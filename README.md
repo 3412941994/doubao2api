@@ -229,7 +229,7 @@ doubao2api/
 ├── public/                   纯原生静态管理台（HTML / CSS / ESM JS）
 ├── cli/dob.js                CLI 自检、模型查看、生 Key 与备用 CDP 导入
 ├── deploy/                   systemd 服务单元与 Nginx 反代配置模板
-├── docs/                     部署指南、协议逆向记录与架构文档
+├── docs/                     部署指南与界面截图
 ├── test/                     node:test 单元测试套件
 ├── Dockerfile                Node 22 Alpine 容器镜像定义
 └── docker-compose.yml        Compose 编排配置
@@ -240,10 +240,35 @@ doubao2api/
 ## 文档导航
 
 - 部署运维手册：[docs/DEPLOY.md](docs/DEPLOY.md)
-- 上游协议与抓包实测记录：[docs/DESIGN.md](docs/DESIGN.md)
-- 开发者架构与踩坑指南：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
-- 演进路线规划：[docs/ROADMAP.md](docs/ROADMAP.md)
-- 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
+
+---
+
+## 更新日志
+
+### 2026-12-06（v0.4.x · 网关可靠性与多账号调度）
+- **流式网关稳定性与缓存优化（PR #1）**：
+  - 修复静态资源路由中的变量遮蔽问题，完善静态文件与 SPA 路由访问。
+  - 改用 `res.once("close")` 精准检测客户端提前断开，并在会话预读与流转发阶段及时取消上游请求、释放账号并发槽；新增 SSE 写入背压等待（`drain`）。
+  - 按 SSE 规范优化分帧解析，保留纯文本增量空格并兼容跨块 CRLF/CR 换行。
+  - 模型列表新增 10 分钟进程内内存缓存与并发刷新合并，降低重复读盘与上游请求。
+  - 新增离线 HTTP 网关与模型缓存回归测试（全部 70 个用例通过）。
+- **多账号调度池、错误分级与容错**：
+  - 上游错误统一分级（`auth` / `risk` / `rate` / `exhausted` / `transport` / `upstream`），新增按账号粒度并发信号量（`DOB_MAX_CONCURRENCY`）与首字前指数退避重试（`DOB_MAX_RETRIES`）。
+  - 支持「积分优先 / 轮询调度 / 手动指定」多账号策略、首字前故障自动切号、豆包实时积分探测与账号状态恢复，管理台「账号」页同步联动。
+- **响应优化与协议补齐**：
+  - 收到 `SSE_REPLY_END (end_type=1)` 提前收尾并主动关闭上游连接，显著降低尾延迟；提取思考标题并透出至 `reasoning_content`。
+  - 三套协议全部补齐 Token 估算，OpenAI Chat 支持 `stream_options.include_usage`。
+  - 新增不注入办公人设的普通对话模型（`doubao-fast` / `doubao-expert`），支持 `x-doubao-conversation-id` 服务端多轮会话复用，并默认自动清理临时会话（`DOB_AUTO_DELETE_CONVERSATION`）。
+- **前端界面与生产部署**：
+  - 管理台重构为极简浅色界面并适配移动端；完善 Docker / Docker Compose、systemd、Nginx 反代模板及部署指南。
+
+### 2026-11-14（v0.4.0）
+- 新增多用户与角色权限系统（`admin` / `user`，scrypt 加盐密码哈希，无自助注册，改密或删号即时踢下线）。
+- 豆包 App 扫码改为登录管理台后在「账号」页绑定；修复按本地时区统计每日调用量。
+
+### 2026-11-13（v0.1.0 – v0.3.0）
+- 零第三方依赖实现 OpenAI Chat、OpenAI Responses、Anthropic Messages 三套协议网关与流式转发。
+- 支持豆包 App 网页扫码绑定、API Key 签发与每日额度控制、定时登录态保活及单页管理台（SPA）。
 
 ---
 

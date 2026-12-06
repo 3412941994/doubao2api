@@ -13,3 +13,9 @@ node_modules/
 .vscode/
 .idea/
 .DS_Store
+
+# 内部开发文档与变更记录（仅保留本地，不上传至远程仓库）
+docs/DESIGN.md
+docs/DEVELOPMENT.md
+docs/ROADMAP.md
+CHANGELOG.md
