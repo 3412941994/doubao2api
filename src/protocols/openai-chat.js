@@ -5,10 +5,12 @@
  * - 思考过程通过 delta.reasoning_content / message.reasoning_content 透出
  *   （豆包仅下发标题级思考文案，GLM 等模型可能不下发，非完整思维链）。
  * - usage 采用本地字符估算（CJK 1 token/字，其余 ceil(len/4)），支持 stream_options.include_usage。
+ * - 支持 tools / functions 与 tool_choice（通过 Prompt 协议注入与流式/非流式解析转换为标准 tool_calls）。
  */
 import { config } from "../config.js";
 import { normalize, run, resolveReasoningEffort, peekConversationMeta } from "./core.js";
 import { newCompletionId, makeChunk, makeUsageChunk, makeCompletion, makeError, buildUsage } from "../translate/response.js";
+import { createToolStreamParser, parseToolCallsFromText } from "../translate/tools.js";
 
 export async function handleChatCompletions(
   payload,
@@ -19,15 +21,6 @@ export async function handleChatCompletions(
   if (!Array.isArray(messages) || !messages.length) {
     return { error: makeError("messages 不能为空", { type: "invalid_request_error", status: 400 }) };
   }
-  if (payload.tools || payload.functions) {
-    return {
-      error: makeError("当前版本暂不支持 tools/function calling", {
-        type: "invalid_request_error",
-        code: "unsupported_parameter",
-        status: 400,
-      }),
-    };
-  }
 
   let norm;
   try {
@@ -36,6 +29,10 @@ export async function handleChatCompletions(
       messages,
       reasoning: resolveReasoningEffort(payload) ?? undefined,
       defaultEffort: config.defaultReasoningEffort,
+      tools: payload.tools,
+      functions: payload.functions,
+      toolChoice: payload.tool_choice,
+      functionCall: payload.function_call,
     });
   } catch (e) {
     return { error: makeError(e.message, { type: "invalid_request_error", status: 400 }) };
@@ -65,6 +62,52 @@ export async function handleChatCompletions(
         let fullReasoning = "";
         let reasoningSent = false;
         let finishSent = false;
+        let toolIdx = 0;
+        const toolParser = norm.toolsEnabled
+          ? createToolStreamParser({ allowedNames: norm.allowedToolNames, idPrefix: "call" })
+          : null;
+
+        function* emitParsed(items) {
+          for (const item of items) {
+            if (item.type === "text") {
+              yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: { content: item.text } }))}\n\n`;
+            } else if (item.type === "tool_call") {
+              const idx = toolIdx++;
+              yield `data: ${JSON.stringify(
+                makeChunk({
+                  id,
+                  model: responseModel,
+                  created,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: idx,
+                        id: item.call.id,
+                        type: "function",
+                        function: { name: item.call.name, arguments: "" },
+                      },
+                    ],
+                  },
+                }),
+              )}\n\n`;
+              yield `data: ${JSON.stringify(
+                makeChunk({
+                  id,
+                  model: responseModel,
+                  created,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: idx,
+                        function: { arguments: item.call.argumentsJson },
+                      },
+                    ],
+                  },
+                }),
+              )}\n\n`;
+            }
+          }
+        }
 
         yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: { role: "assistant", content: "" } }))}\n\n`;
         for await (const ev of events) {
@@ -75,18 +118,26 @@ export async function handleChatCompletions(
             yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: { reasoning_content: deltaText } }))}\n\n`;
           } else if (ev.type === "text") {
             if (includeUsage) fullText += ev.text;
-            yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: { content: ev.text } }))}\n\n`;
+            if (toolParser) {
+              yield* emitParsed(toolParser.feed(ev.text));
+            } else {
+              yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: { content: ev.text } }))}\n\n`;
+            }
           } else if (ev.type === "error") {
             yield `data: ${JSON.stringify({ error: { message: ev.message, type: "upstream_error", code: ev.code ?? null } })}\n\n`;
             yield "data: [DONE]\n\n";
             return;
           } else if (ev.type === "end") {
+            if (toolParser) yield* emitParsed(toolParser.flush());
             finishSent = true;
-            yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: {}, finishReason: ev.reason || "stop" }))}\n\n`;
+            const reason = toolIdx > 0 ? "tool_calls" : ev.reason || "stop";
+            yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: {}, finishReason: reason }))}\n\n`;
           }
         }
         if (!finishSent) {
-          yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: {}, finishReason: "stop" }))}\n\n`;
+          if (toolParser) yield* emitParsed(toolParser.flush());
+          const reason = toolIdx > 0 ? "tool_calls" : "stop";
+          yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: {}, finishReason: reason }))}\n\n`;
         }
         if (includeUsage) {
           const usage = buildUsage(norm.prompt, fullText + fullReasoning);
@@ -97,19 +148,28 @@ export async function handleChatCompletions(
     };
   }
 
-  let content = "";
+  let rawContent = "";
   const reasoningParts = [];
   let finishReason = "stop";
   for await (const ev of events) {
     if (ev.conversationId && !resolvedCid) resolvedCid = String(ev.conversationId);
     if (ev.type === "reasoning") reasoningParts.push(ev.text);
-    else if (ev.type === "text") content += ev.text;
+    else if (ev.type === "text") rawContent += ev.text;
     else if (ev.type === "error") return { error: makeError(ev.message, { code: ev.code ?? null, status: ev.httpStatus || 502 }) };
     else if (ev.type === "end") finishReason = ev.reason || "stop";
   }
 
   const reasoningContent = reasoningParts.join("\n");
-  const usage = buildUsage(norm.prompt, content + reasoningContent);
+  const usage = buildUsage(norm.prompt, rawContent + reasoningContent);
+
+  let content = rawContent;
+  let toolCalls = [];
+  if (norm.toolsEnabled) {
+    const parsed = parseToolCallsFromText(rawContent, { allowedNames: norm.allowedToolNames, idPrefix: "call" });
+    content = parsed.text;
+    toolCalls = parsed.toolCalls;
+  }
+
   return {
     conversationId: keepConversation ? resolvedCid || undefined : undefined,
     body: makeCompletion({
@@ -119,6 +179,7 @@ export async function handleChatCompletions(
       content,
       finishReason,
       reasoningContent: reasoningContent || undefined,
+      toolCalls,
       usage,
     }),
   };

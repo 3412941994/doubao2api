@@ -58,15 +58,38 @@ export function makeUsageChunk({ id, model, created, usage }) {
 }
 
 /** 非流式完整响应 */
-export function makeCompletion({ id, model, created, content, finishReason = "stop", reasoningContent, usage }) {
-  const message = { role: "assistant", content };
+export function makeCompletion({
+  id,
+  model,
+  created,
+  content,
+  finishReason = "stop",
+  reasoningContent,
+  toolCalls,
+  usage,
+}) {
+  const hasTools = Array.isArray(toolCalls) && toolCalls.length > 0;
+  const message = {
+    role: "assistant",
+    content: hasTools && !content ? null : content,
+  };
   if (reasoningContent) message.reasoning_content = reasoningContent;
+  if (hasTools) {
+    message.tool_calls = toolCalls.map((tc) => ({
+      id: tc.id,
+      type: "function",
+      function: {
+        name: tc.name,
+        arguments: tc.argumentsJson ?? JSON.stringify(tc.arguments || {}),
+      },
+    }));
+  }
   return {
     id,
     object: "chat.completion",
     created,
     model,
-    choices: [{ index: 0, message, finish_reason: finishReason, logprobs: null }],
+    choices: [{ index: 0, message, finish_reason: hasTools ? "tool_calls" : finishReason, logprobs: null }],
     usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
 }

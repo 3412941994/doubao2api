@@ -5,6 +5,7 @@
  * 这里采用无状态策略：每次请求都新建一个豆包会话，把历史 messages 拍平进 prompt。
  * 好处是并发/分支不会互相污染，代价是历史上下文要重复传（和 OpenAI 原生行为一致）。
  */
+import { formatToolCallTag } from "./tools.js";
 
 /** 把 OpenAI 的 content（string | 数组）压成纯文本 */
 export function contentToText(content) {
@@ -14,8 +15,8 @@ export function contentToText(content) {
     return content
       .map((part) => {
         if (typeof part === "string") return part;
-        if (part?.type === "text") return part.text || "";
-        if (part?.type === "image_url") return "[图片]";
+        if (part?.type === "text" || part?.type === "input_text" || part?.type === "output_text") return part.text || "";
+        if (part?.type === "image_url" || part?.type === "input_image") return "[图片]";
         return "";
       })
       .filter(Boolean)
@@ -24,38 +25,87 @@ export function contentToText(content) {
   return String(content);
 }
 
+function isToolResultMsg(m) {
+  return m?.role === "tool" || m?.role === "function";
+}
+
+function formatToolResult(m) {
+  const namePart = m.name ? ` ${m.name}` : "";
+  const idPart = m.tool_call_id ? ` (${m.tool_call_id})` : "";
+  const errPart = m.is_error ? " [错误]" : "";
+  return `[工具返回${namePart}${idPart}${errPart}]\n${contentToText(m.content)}`;
+}
+
+function formatMessageBody(m) {
+  if (isToolResultMsg(m)) return formatToolResult(m);
+  const segs = [];
+  const text = contentToText(m.content);
+  if (text) segs.push(text);
+  if (Array.isArray(m.tool_calls)) {
+    for (const tc of m.tool_calls) {
+      const fn = tc?.function || tc;
+      if (fn?.name) segs.push(formatToolCallTag(fn.name, fn.arguments));
+    }
+  } else if (m.function_call?.name) {
+    segs.push(formatToolCallTag(m.function_call.name, m.function_call.arguments));
+  }
+  return segs.join("\n").trim();
+}
+
 /**
  * 把 OpenAI messages 拍平成一段给豆包的提问文本。
  * @param {Array} messages
+ * @param {{ toolsPrompt?: string }} [opts]
  * @returns {string}
  */
-export function messagesToPrompt(messages) {
+export function messagesToPrompt(messages, { toolsPrompt = "" } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new Error("messages 不能为空");
   }
 
-  const system = messages
+  const systemParts = messages
     .filter((m) => m.role === "system" || m.role === "developer")
     .map((m) => contentToText(m.content))
-    .filter(Boolean)
-    .join("\n\n");
+    .filter(Boolean);
+  if (toolsPrompt) systemParts.push(toolsPrompt);
+  const system = systemParts.join("\n\n");
 
   const rest = messages.filter((m) => m.role !== "system" && m.role !== "developer");
   if (rest.length === 0) throw new Error("messages 里没有用户消息");
 
-  const last = rest[rest.length - 1];
-  const history = rest.slice(0, -1);
+  // 尾部若连续出现一个或多个工具返回消息，将其整体作为本轮输入交给模型继续作答
+  let splitIdx = rest.length - 1;
+  if (isToolResultMsg(rest[rest.length - 1])) {
+    while (splitIdx > 0 && isToolResultMsg(rest[splitIdx - 1])) {
+      splitIdx--;
+    }
+  }
+
+  const history = rest.slice(0, splitIdx);
+  const tail = rest.slice(splitIdx);
 
   const parts = [];
   if (system) parts.push(`[系统指令]\n${system}`);
   if (history.length) {
     parts.push("[对话历史]");
     for (const m of history) {
-      const role = m.role === "user" ? "用户" : m.role === "assistant" ? "助手" : m.role;
-      parts.push(`${role}：${contentToText(m.content)}`);
+      if (isToolResultMsg(m)) {
+        parts.push(formatToolResult(m));
+      } else {
+        const role = m.role === "user" ? "用户" : m.role === "assistant" ? "助手" : m.role;
+        const body = formatMessageBody(m);
+        if (body) parts.push(`${role}：${body}`);
+      }
     }
   }
-  parts.push(contentToText(last.content));
+
+  if (tail.every(isToolResultMsg)) {
+    parts.push(tail.map(formatToolResult).join("\n\n"));
+    parts.push("请根据以上工具返回结果继续回复用户；若仍需调用工具，请继续按 <tool_call> 格式输出。");
+  } else {
+    parts.push(tail.map(formatMessageBody).filter(Boolean).join("\n\n"));
+  }
+
   return parts.join("\n\n").trim();
 }
 

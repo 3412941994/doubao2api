@@ -18,7 +18,7 @@ doubao2api（/v1/chat/completions · /v1/responses · /v1/messages）
 
 很多客户端与开发工具（如 Cherry Studio、ChatBox、LobeChat、Claude Code、OpenAI Agents SDK）仅支持标准 OpenAI 或 Anthropic 协议。`doubao2api` 的作用是：
 
-1. **三套主流协议一站兼容**：一套服务同时暴露 `POST /v1/chat/completions`（OpenAI Chat）、`POST /v1/responses`（OpenAI Responses）、`POST /v1/messages`（Anthropic Messages）与 `GET /v1/models`，均支持流式（SSE）与非流式。
+1. **三套主流协议一站兼容**：一套服务同时暴露 `POST /v1/chat/completions`（OpenAI Chat）、`POST /v1/responses`（OpenAI Responses）、`POST /v1/messages`（Anthropic Messages）与 `GET /v1/models`，均支持流式（SSE）、非流式及 **Tools / Function Calling 协议适配**。
 2. **零第三方依赖**：`package.json` 的 `dependencies` 为 `{}`，仅基于 Node.js（≥ 20）内置模块与原生 `fetch`，无需 `npm install` 即可运行。
 3. **开箱即用的 Web 管理台**：纯静态 SPA 极简浅色界面，提供调用趋势图、豆包 App 网页扫码绑定、多账号积分/轮询调度、API Key 每日额度控制、多用户角色权限管理。
 4. **生产可用特性**：单账号并发信号量防风控、首字前指数退避重试与故障自动切号、实时积分探测、`SSE_REPLY_END` 提前收尾降延迟、三协议 Token 估算与 `stream_options.include_usage`、默认自动清理临时会话（不污染豆包工作历史记录）。
@@ -60,6 +60,8 @@ doubao2api（/v1/chat/completions · /v1/responses · /v1/messages）
 `model` 字段支持精确 key、显示名与别名（`deepseek` / `kimi` / `glm` / `qwen` / `doubao` / `auto` / `fast` / `expert`）。
 
 > **服务端会话复用（可选）**：在请求头携带 `x-doubao-conversation-id: new`（创建可复用会话）或传入响应头返回的 `x-doubao-conversation-id: <cid>` 即可在豆包服务端延续多轮上下文；复用模式下会自动跳过临时会话删除。
+>
+> **工具调用（Tools / Function Calling）**：三套协议均已支持 `tools` / `tool_choice` 及多轮 `tool_calls` / `tool_use` / `function_call` 闭环（网关通过 Prompt 协议注入与防泄漏流式解析适配）。推荐搭配 `doubao-fast`、`doubao-expert` 或 `person-kimi-k3-1-pro-261111` 使用（工作模式 `agent_mode=1` 下 DeepSeek / GLM 受上游内置办公人设影响，工具触发率较低）。
 
 ---
 
@@ -244,6 +246,12 @@ doubao2api/
 ---
 
 ## 更新日志
+
+### 2026-12-07（v0.4.x · 三协议 Tools / Function Calling 适配）
+- **新增通用工具调用适配层**（`src/translate/tools.js`）：
+  - 支持 OpenAI Chat（`tools` / `functions` / `tool_choice` → `tool_calls` + `finish_reason: "tool_calls"`）、Anthropic Messages（`tools` / `tool_choice` → `tool_use` + `stop_reason: "tool_use"`）与 OpenAI Responses（`tools` → `function_call` 输出项）三套协议的流式与非流式工具调用。
+  - 实现流式 `<tool_call>` 前缀暂存状态机，避免标签碎片泄漏到正文，并支持多工具并行调用与多轮工具结果回传（`role: "tool"`、`tool_result`、`function_call_output`）。
+  - 新增 `test/tools.test.js` 单元测试与离线 HTTP 回归（全部 78 个用例通过）。
 
 ### 2026-12-06（v0.4.x · 网关可靠性与多账号调度）
 - **流式网关稳定性与缓存优化（PR #1）**：

@@ -3,11 +3,13 @@
  *
  * 这是 OpenAI 2025 年推出的新接口，和 chat/completions 并行存在。
  * 文档：https://platform.openai.com/docs/api-reference/responses
+ * 支持 tools / tool_choice（通过 Prompt 协议适配为标准 function_call 输出项）。
  */
 import { randomBytes } from "node:crypto";
 import { config } from "../config.js";
 import { normalize, run, responsesToMessages, peekConversationMeta } from "./core.js";
 import { estimateTokens, buildUsage } from "../translate/response.js";
+import { createToolStreamParser, parseToolCallsFromText } from "../translate/tools.js";
 
 const rid = (p) => `${p}_${randomBytes(16).toString("hex")}`;
 
@@ -46,7 +48,14 @@ export async function handleResponses(
     const effort = payload?.reasoning?.effort
       ? { minimal: 3, low: 3, medium: 5, high: 7 }[String(payload.reasoning.effort).toLowerCase()]
       : undefined;
-    norm = await normalize({ model, messages, reasoning: effort, defaultEffort: config.defaultReasoningEffort });
+    norm = await normalize({
+      model,
+      messages,
+      reasoning: effort,
+      defaultEffort: config.defaultReasoningEffort,
+      tools: payload.tools,
+      toolChoice: payload.tool_choice,
+    });
   } catch (e) {
     return { error: errResp(e.message) };
   }
@@ -69,8 +78,8 @@ export async function handleResponses(
     output,
     usage: usage || { input_tokens: inputTokens, output_tokens: 0, total_tokens: inputTokens },
     parallel_tool_calls: true,
-    tool_choice: "auto",
-    tools: [],
+    tool_choice: payload.tool_choice ?? "auto",
+    tools: Array.isArray(payload.tools) ? payload.tools : [],
   });
 
   if (stream) {
@@ -90,85 +99,240 @@ export async function handleResponses(
         yield send("response.created", { response: baseResponse("in_progress", []) });
         yield send("response.in_progress", { response: baseResponse("in_progress", []) });
 
-        const item = {
-          type: "message",
-          id: msgId,
-          status: "in_progress",
-          role: "assistant",
-          content: [],
-        };
-        yield send("response.output_item.added", { output_index: 0, item });
-        yield send("response.content_part.added", {
-          item_id: msgId,
-          output_index: 0,
-          content_index: 0,
-          part: { type: "output_text", text: "", annotations: [] },
-        });
+        if (!norm.toolsEnabled) {
+          const item = {
+            type: "message",
+            id: msgId,
+            status: "in_progress",
+            role: "assistant",
+            content: [],
+          };
+          yield send("response.output_item.added", { output_index: 0, item });
+          yield send("response.content_part.added", {
+            item_id: msgId,
+            output_index: 0,
+            content_index: 0,
+            part: { type: "output_text", text: "", annotations: [] },
+          });
 
-        let full = "";
+          let full = "";
+          for await (const ev of events) {
+            if (ev.type === "text") {
+              full += ev.text;
+              yield send("response.output_text.delta", {
+                item_id: msgId,
+                output_index: 0,
+                content_index: 0,
+                delta: ev.text,
+              });
+            } else if (ev.type === "error") {
+              yield send("response.failed", {
+                response: baseResponse("failed", [], toResponsesUsage(norm.prompt, full)),
+                error: { code: ev.code || "upstream_error", message: ev.message },
+              });
+              return;
+            }
+          }
+
+          const finalUsage = toResponsesUsage(norm.prompt, full);
+          const finalItem = {
+            type: "message",
+            id: msgId,
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: full, annotations: [] }],
+          };
+          yield send("response.output_text.done", {
+            item_id: msgId,
+            output_index: 0,
+            content_index: 0,
+            text: full,
+          });
+          yield send("response.content_part.done", {
+            item_id: msgId,
+            output_index: 0,
+            content_index: 0,
+            part: { type: "output_text", text: full, annotations: [] },
+          });
+          yield send("response.output_item.done", { output_index: 0, item: finalItem });
+          yield send("response.completed", {
+            response: baseResponse("completed", [finalItem], finalUsage),
+          });
+          return;
+        }
+
+        // 工具模式：动态输出 message 与 function_call output_item
+        const toolParser = createToolStreamParser({ allowedNames: norm.allowedToolNames, idPrefix: "call" });
+        const outputItems = [];
+        let rawText = "";
+        let openMsgIndex = -1;
+        let openMsgId = null;
+        let openMsgText = "";
+
+        function* closeOpenMessage() {
+          if (openMsgIndex < 0) return;
+          const finalMsg = {
+            type: "message",
+            id: openMsgId,
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: openMsgText, annotations: [] }],
+          };
+          yield send("response.output_text.done", {
+            item_id: openMsgId,
+            output_index: openMsgIndex,
+            content_index: 0,
+            text: openMsgText,
+          });
+          yield send("response.content_part.done", {
+            item_id: openMsgId,
+            output_index: openMsgIndex,
+            content_index: 0,
+            part: { type: "output_text", text: openMsgText, annotations: [] },
+          });
+          yield send("response.output_item.done", { output_index: openMsgIndex, item: finalMsg });
+          outputItems[openMsgIndex] = finalMsg;
+          openMsgIndex = -1;
+          openMsgId = null;
+          openMsgText = "";
+        }
+
+        function* emitParsed(items) {
+          for (const item of items) {
+            if (item.type === "text") {
+              if (openMsgIndex < 0 && !item.text.trim()) continue;
+              if (openMsgIndex < 0) {
+                openMsgIndex = outputItems.length;
+                openMsgId = rid("msg");
+                openMsgText = "";
+                const msgItem = {
+                  type: "message",
+                  id: openMsgId,
+                  status: "in_progress",
+                  role: "assistant",
+                  content: [],
+                };
+                outputItems.push(msgItem);
+                yield send("response.output_item.added", { output_index: openMsgIndex, item: msgItem });
+                yield send("response.content_part.added", {
+                  item_id: openMsgId,
+                  output_index: openMsgIndex,
+                  content_index: 0,
+                  part: { type: "output_text", text: "", annotations: [] },
+                });
+              }
+              openMsgText += item.text;
+              yield send("response.output_text.delta", {
+                item_id: openMsgId,
+                output_index: openMsgIndex,
+                content_index: 0,
+                delta: item.text,
+              });
+            } else if (item.type === "tool_call") {
+              yield* closeOpenMessage();
+              const idx = outputItems.length;
+              const fcId = rid("fc");
+              const fcInProg = {
+                type: "function_call",
+                id: fcId,
+                call_id: item.call.id,
+                name: item.call.name,
+                arguments: "",
+                status: "in_progress",
+              };
+              yield send("response.output_item.added", { output_index: idx, item: fcInProg });
+              yield send("response.function_call_arguments.delta", {
+                item_id: fcId,
+                output_index: idx,
+                delta: item.call.argumentsJson,
+              });
+              yield send("response.function_call_arguments.done", {
+                item_id: fcId,
+                output_index: idx,
+                arguments: item.call.argumentsJson,
+              });
+              const fcDone = { ...fcInProg, arguments: item.call.argumentsJson, status: "completed" };
+              outputItems.push(fcDone);
+              yield send("response.output_item.done", { output_index: idx, item: fcDone });
+            }
+          }
+        }
+
         for await (const ev of events) {
           if (ev.type === "text") {
-            full += ev.text;
-            yield send("response.output_text.delta", {
-              item_id: msgId,
-              output_index: 0,
-              content_index: 0,
-              delta: ev.text,
-            });
+            rawText += ev.text;
+            yield* emitParsed(toolParser.feed(ev.text));
           } else if (ev.type === "error") {
             yield send("response.failed", {
-              response: baseResponse("failed", [], toResponsesUsage(norm.prompt, full)),
+              response: baseResponse("failed", outputItems, toResponsesUsage(norm.prompt, rawText)),
               error: { code: ev.code || "upstream_error", message: ev.message },
             });
             return;
           }
         }
 
-        const finalUsage = toResponsesUsage(norm.prompt, full);
-        const finalItem = {
-          type: "message",
-          id: msgId,
-          status: "completed",
-          role: "assistant",
-          content: [{ type: "output_text", text: full, annotations: [] }],
-        };
-        yield send("response.output_text.done", {
-          item_id: msgId,
-          output_index: 0,
-          content_index: 0,
-          text: full,
-        });
-        yield send("response.content_part.done", {
-          item_id: msgId,
-          output_index: 0,
-          content_index: 0,
-          part: { type: "output_text", text: full, annotations: [] },
-        });
-        yield send("response.output_item.done", { output_index: 0, item: finalItem });
+        yield* emitParsed(toolParser.flush());
+        yield* closeOpenMessage();
+
+        if (!outputItems.length) {
+          const emptyMsg = {
+            type: "message",
+            id: msgId,
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: "", annotations: [] }],
+          };
+          outputItems.push(emptyMsg);
+        }
+
         yield send("response.completed", {
-          response: baseResponse("completed", [finalItem], finalUsage),
+          response: baseResponse("completed", outputItems, toResponsesUsage(norm.prompt, rawText)),
         });
       },
     };
   }
 
-  let content = "";
+  let rawContent = "";
   for await (const ev of events) {
     if (ev.conversationId && !resolvedCid) resolvedCid = String(ev.conversationId);
-    if (ev.type === "text") content += ev.text;
+    if (ev.type === "text") rawContent += ev.text;
     else if (ev.type === "error") return { error: errResp(ev.message, { status: ev.httpStatus || 502, code: ev.code ?? null }) };
   }
 
-  const item = {
-    type: "message",
-    id: msgId,
-    status: "completed",
-    role: "assistant",
-    content: [{ type: "output_text", text: content, annotations: [] }],
-  };
+  const output = [];
+  if (norm.toolsEnabled) {
+    const parsed = parseToolCallsFromText(rawContent, { allowedNames: norm.allowedToolNames, idPrefix: "call" });
+    if (parsed.text || !parsed.toolCalls.length) {
+      output.push({
+        type: "message",
+        id: msgId,
+        status: "completed",
+        role: "assistant",
+        content: [{ type: "output_text", text: parsed.text, annotations: [] }],
+      });
+    }
+    for (const tc of parsed.toolCalls) {
+      output.push({
+        type: "function_call",
+        id: rid("fc"),
+        call_id: tc.id,
+        name: tc.name,
+        arguments: tc.argumentsJson,
+        status: "completed",
+      });
+    }
+  } else {
+    output.push({
+      type: "message",
+      id: msgId,
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: rawContent, annotations: [] }],
+    });
+  }
 
   return {
     conversationId: keepConversation ? resolvedCid || undefined : undefined,
-    body: baseResponse("completed", [item], toResponsesUsage(norm.prompt, content)),
+    body: baseResponse("completed", output, toResponsesUsage(norm.prompt, rawContent)),
   };
 }

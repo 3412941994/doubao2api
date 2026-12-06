@@ -6,6 +6,7 @@ import { streamCompletion } from "../upstream/completion.js";
 import { UpstreamError, classifyUpstreamError } from "../upstream/client.js";
 import { getCandidateAccounts, markAccountSuccess, markAccountFailure } from "../store/accounts.js";
 import { messagesToPrompt, resolveReasoningEffort } from "../translate/request.js";
+import { normalizeTools, normalizeToolChoice, buildToolsSystemPrompt, formatToolCallTag } from "../translate/tools.js";
 import { log } from "../logger.js";
 
 const FAILOVER_KINDS = new Set(["auth", "risk", "rate", "exhausted", "transport"]);
@@ -28,10 +29,22 @@ export function clampEffort(effort, levels, fallback) {
 
 /**
  * 把各协议的消息格式统一成内部格式。
- * @returns {{ modelKey, modelItemKey, modelName, effort, prompt, itemId, agentMode, modeId, conversationMode, modelExtraParams }}
+ * @returns {{ modelKey, modelItemKey, modelName, effort, prompt, itemId, agentMode, modeId, conversationMode, modelExtraParams, toolsEnabled, allowedToolNames }}
  */
-export async function normalize({ model, messages, reasoning, defaultEffort }) {
-  const prompt = messagesToPrompt(messages);
+export async function normalize({
+  model,
+  messages,
+  reasoning,
+  defaultEffort,
+  tools,
+  functions,
+  toolChoice,
+  functionCall,
+}) {
+  const normalizedTools = normalizeTools(tools, functions);
+  const normalizedChoice = normalizeToolChoice(toolChoice, functionCall);
+  const toolsPrompt = buildToolsSystemPrompt(normalizedTools, normalizedChoice);
+  const prompt = messagesToPrompt(messages, { toolsPrompt });
   const { key: modelKey, model: info } = await resolveModel(model);
   const rawEffort = reasoning ?? info?.defaultLevel ?? defaultEffort ?? 5;
   const effort = clampEffort(rawEffort, info?.levels, info?.defaultLevel);
@@ -46,6 +59,8 @@ export async function normalize({ model, messages, reasoning, defaultEffort }) {
     modeId: info?.modeId,
     conversationMode: info?.conversationMode,
     modelExtraParams: info?.modelExtraParams,
+    toolsEnabled: normalizedTools.length > 0 && normalizedChoice.mode !== "none",
+    allowedToolNames: normalizedTools.map((t) => t.name),
   };
 }
 
@@ -270,7 +285,23 @@ export async function peekConversationMeta(events, { signal } = {}) {
   return { conversationId, events: replay() };
 }
 
-/** 把 Anthropic 的 content 数组拍平成 OpenAI 风格 messages */
+function anthropicToolResultContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => {
+        if (typeof c === "string") return c;
+        if (c?.type === "text") return c.text || "";
+        if (c?.type === "image") return "[图片]";
+        return JSON.stringify(c);
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return content == null ? "" : JSON.stringify(content);
+}
+
+/** 把 Anthropic 的 content 数组拍平成 OpenAI 风格 messages（含 tool_use / tool_result） */
 export function anthropicToMessages({ system, messages }) {
   const out = [];
   if (system) {
@@ -282,24 +313,45 @@ export function anthropicToMessages({ system, messages }) {
     if (sysText.trim()) out.push({ role: "system", content: sysText });
   }
   for (const m of messages || []) {
-    const text = Array.isArray(m.content)
-      ? m.content
-          .map((b) => {
-            if (typeof b === "string") return b;
-            if (b?.type === "text") return b.text || "";
-            if (b?.type === "image") return "[图片]";
-            if (b?.type === "tool_result") return `[工具结果] ${JSON.stringify(b.content)}`;
-            return "";
-          })
-          .filter(Boolean)
-          .join("\n")
-      : String(m.content ?? "");
-    out.push({ role: m.role === "assistant" ? "assistant" : "user", content: text });
+    const role = m.role === "assistant" ? "assistant" : "user";
+    if (!Array.isArray(m.content)) {
+      out.push({ role, content: String(m.content ?? "") });
+      continue;
+    }
+
+    const textParts = [];
+    const flushText = () => {
+      if (textParts.length) {
+        out.push({ role, content: textParts.join("\n") });
+        textParts.length = 0;
+      }
+    };
+
+    for (const b of m.content) {
+      if (typeof b === "string") {
+        if (b) textParts.push(b);
+      } else if (b?.type === "text") {
+        if (b.text) textParts.push(b.text);
+      } else if (b?.type === "image") {
+        textParts.push("[图片]");
+      } else if (b?.type === "tool_use" && b.name) {
+        textParts.push(formatToolCallTag(b.name, b.input));
+      } else if (b?.type === "tool_result") {
+        flushText();
+        out.push({
+          role: "tool",
+          tool_call_id: b.tool_use_id || "",
+          is_error: Boolean(b.is_error),
+          content: anthropicToolResultContent(b.content),
+        });
+      }
+    }
+    flushText();
   }
   return out;
 }
 
-/** 把 OpenAI Responses 的 input 拍平成 OpenAI 风格 messages */
+/** 把 OpenAI Responses 的 input 拍平成 OpenAI 风格 messages（含 function_call / function_call_output） */
 export function responsesToMessages({ instructions, input }) {
   const out = [];
   if (instructions) out.push({ role: "system", content: String(instructions) });
@@ -315,8 +367,16 @@ export function responsesToMessages({ instructions, input }) {
         continue;
       }
       if (!item || typeof item !== "object") continue;
-      // 输入消息
-      if (item.type === "message" || item.role) {
+
+      if (item.type === "function_call" && item.name) {
+        out.push({ role: "assistant", content: formatToolCallTag(item.name, item.arguments) });
+      } else if (item.type === "function_call_output") {
+        out.push({
+          role: "tool",
+          tool_call_id: item.call_id || "",
+          content: typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? ""),
+        });
+      } else if (item.type === "message" || item.role) {
         const text = Array.isArray(item.content)
           ? item.content
               .map((c) => (typeof c === "string" ? c : c?.text || (c?.type === "input_image" ? "[图片]" : "")))
