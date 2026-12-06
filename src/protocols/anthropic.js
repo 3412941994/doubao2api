@@ -50,7 +50,7 @@ export async function handleAnthropicMessages(
 
   if (stream) {
     if (keepConversation && !resolvedCid) {
-      const peeked = await peekConversationMeta(events);
+      const peeked = await peekConversationMeta(events, { signal });
       resolvedCid = peeked.conversationId;
       events = peeked.events;
     }

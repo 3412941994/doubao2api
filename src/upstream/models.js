@@ -11,6 +11,8 @@ import { config, loadModelCache, saveModelCache } from "../config.js";
 import { log } from "../logger.js";
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
+let modelCache;
+let refreshInFlight;
 
 const THIRD_PARTY_EXTRA = { memory_profile: "300k_230", total_window_size: "300000" };
 const DEFAULT_EXTRA = { total_window_size: "256000" };
@@ -142,18 +144,18 @@ function extractFromBriefList(json) {
   return [...out.values()];
 }
 
-/**
- * 拉模型列表。带 10 分钟内存缓存 + 落盘缓存，接口失败时回退到内置表。
- */
-export async function listModels({ force = false } = {}) {
-  if (!force) {
+function getCachedModels() {
+  if (modelCache === undefined) {
     const disk = loadModelCache();
-    const validSchema = Array.isArray(disk?.models) && disk.models.length && disk.models.every((m) => m.itemId != null);
-    if (validSchema && Date.now() - disk.savedAt < CACHE_TTL_MS) {
-      return mergeNormalChatModels(disk.models);
-    }
+    const validSchema = Array.isArray(disk?.models) && disk.models.length && disk.models.every(
+      (m) => m?.itemId != null && typeof m.key === "string" && typeof m.name === "string",
+    );
+    modelCache = validSchema ? { savedAt: disk.savedAt, models: mergeNormalChatModels(disk.models) } : null;
   }
+  return modelCache && Date.now() - modelCache.savedAt < CACHE_TTL_MS ? modelCache.models : null;
+}
 
+async function refreshModelList() {
   try {
     const json = await upstreamJson("/alice/slot/action_bar_v3/brief_list", {
       body: { bot_id: config.botId, language_code: "zh" },
@@ -161,7 +163,12 @@ export async function listModels({ force = false } = {}) {
     const models = extractFromBriefList(json);
     if (models.length) {
       const merged = mergeNormalChatModels(models);
-      saveModelCache(merged);
+      modelCache = { savedAt: Date.now(), models: merged };
+      try {
+        saveModelCache(merged);
+      } catch (e) {
+        log.warn("写入模型列表缓存失败:", e.message);
+      }
       log.info(`模型列表已更新，共 ${merged.length} 个`);
       return merged;
     }
@@ -170,6 +177,19 @@ export async function listModels({ force = false } = {}) {
     log.warn("拉取模型列表失败，使用内置表:", e.message);
   }
   return BUILTIN_MODELS;
+}
+
+/** 10 分钟内优先使用内存缓存，并发刷新共享同一次上游请求。 */
+export async function listModels({ force = false } = {}) {
+  if (!force) {
+    const cached = getCachedModels();
+    if (cached) return cached;
+  }
+
+  refreshInFlight ??= refreshModelList().finally(() => {
+    refreshInFlight = undefined;
+  });
+  return refreshInFlight;
 }
 
 /** 把用户传来的 model 名解析成 model_item_key */

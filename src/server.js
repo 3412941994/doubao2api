@@ -7,6 +7,7 @@
  *   协议端点  /v1/**         → API Key（Authorization: Bearer / x-api-key）
  */
 import http from "node:http";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -158,11 +159,15 @@ async function handleProtocol(req, res, kind) {
   try {
     payload = await readBody(req);
   } catch (e) {
+    if (res.destroyed) return;
     return sendJson(res, 400, makeError(e.message, { type: "invalid_request_error", status: 400 }));
   }
 
+  if (res.destroyed) return;
   const abort = new AbortController();
-  req.on("close", () => abort.abort());
+  res.once("close", () => {
+    if (!res.writableFinished) abort.abort();
+  });
 
   const usage = recordUsage(auth.record.id);
   if (usage.over) {
@@ -183,10 +188,12 @@ async function handleProtocol(req, res, kind) {
     else if (kind === "responses") result = await handleResponses(payload, protoOpts);
     else result = await handleAnthropicMessages(payload, protoOpts);
   } catch (e) {
+    if (abort.signal.aborted) return;
     log.error("协议处理异常:", e?.stack || e.message);
     return sendJson(res, 500, makeError(e.message, { type: "server_error", status: 500 }));
   }
 
+  if (abort.signal.aborted) return;
   if (result.error) {
     const { status = 400, body } = result.error;
     return sendJson(res, status, body);
@@ -210,12 +217,12 @@ async function handleProtocol(req, res, kind) {
     try {
       for await (const chunk of result.sse()) {
         if (abort.signal.aborted) break;
-        res.write(chunk);
+        if (!res.write(chunk)) await once(res, "drain", { signal: abort.signal });
       }
     } catch (e) {
       if (!abort.signal.aborted) log.error("流式转发异常:", e.message);
     }
-    res.end();
+    if (!res.destroyed) res.end();
     return;
   }
 
@@ -486,37 +493,37 @@ async function handleAdmin(req, res, path) {
 export function createServer() {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-    const path = url.pathname.replace(/\/+$/, "") || "/";
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
     if (cors(req, res)) return;
 
     try {
-      if (path === "/health") {
+      if (pathname === "/health") {
         return sendJson(res, 200, { ok: true, service: "doubao2api", version: "0.4.0" });
       }
 
-      if (path.startsWith("/api/auth/")) return await handleAuth(req, res, path);
-      if (path.startsWith("/api/")) return await handleAdmin(req, res, path);
+      if (pathname.startsWith("/api/auth/")) return await handleAuth(req, res, pathname);
+      if (pathname.startsWith("/api/")) return await handleAdmin(req, res, pathname);
 
-      if (path === "/v1/models" && req.method === "GET") {
+      if (pathname === "/v1/models" && req.method === "GET") {
         const auth = authApiKey(req);
         if (!auth.ok) return sendJson(res, 401, makeError(auth.reason, { code: "invalid_api_key", status: 401 }));
         return sendJson(res, 200, makeModelList(await listModels()));
       }
-      if (path === "/v1/chat/completions" && req.method === "POST") return await handleProtocol(req, res, "chat");
-      if (path === "/v1/responses" && req.method === "POST") return await handleProtocol(req, res, "responses");
-      if (path === "/v1/messages" && req.method === "POST") return await handleProtocol(req, res, "anthropic");
+      if (pathname === "/v1/chat/completions" && req.method === "POST") return await handleProtocol(req, res, "chat");
+      if (pathname === "/v1/responses" && req.method === "POST") return await handleProtocol(req, res, "responses");
+      if (pathname === "/v1/messages" && req.method === "POST") return await handleProtocol(req, res, "anthropic");
 
-      if (path === "/" || path === "/login" || path === "/admin") return serveStatic(res, "index.html");
-      if (path.startsWith("/static/")) return serveStatic(res, path.slice("/static/".length));
+      if (pathname === "/" || pathname === "/login" || pathname === "/admin") return serveStatic(res, "index.html");
+      if (pathname.startsWith("/static/")) return serveStatic(res, pathname.slice("/static/".length));
 
-      if (req.method === "GET" && !path.startsWith("/v1")) {
-        const ext = path.extname(path);
-        if (ext) return serveStatic(res, path.slice(1));
+      if (req.method === "GET" && !pathname.startsWith("/v1")) {
+        const ext = path.extname(pathname);
+        if (ext) return serveStatic(res, pathname.slice(1));
         return serveStatic(res, "index.html");
       }
 
-      return sendJson(res, 404, { error: `未知路由 ${req.method} ${path}` });
+      return sendJson(res, 404, { error: `未知路由 ${req.method} ${pathname}` });
     } catch (e) {
       log.error("未捕获异常:", e?.stack || e.message);
       if (!res.headersSent) sendJson(res, 500, { error: e.message || "内部错误" });

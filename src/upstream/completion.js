@@ -252,7 +252,10 @@ function parseRawSSEBlock(raw) {
   const dataLines = [];
   for (const line of raw.split("\n")) {
     if (line.startsWith("event:")) event = line.slice(6).trim();
-    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    else if (line.startsWith("data:")) {
+      const value = line.slice(5);
+      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+    }
   }
   if (!dataLines.length) return null;
   const dataStr = dataLines.join("\n");
@@ -270,15 +273,19 @@ export async function* parseSSE(stream) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let previousEndedWithCR = false;
   let finished = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) {
-        finished = true;
-        break;
+      finished = done;
+      const text = done ? decoder.decode() : decoder.decode(value, { stream: true });
+      if (text) {
+        // CRLF 可能在网络块边界分开，已处理 CR 时跳过下一块开头的 LF。
+        const start = previousEndedWithCR && text.startsWith("\n") ? 1 : 0;
+        previousEndedWithCR = text.endsWith("\r");
+        buffer += text.slice(start).replace(/\r\n?/g, "\n");
       }
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
       let sep;
       while ((sep = buffer.indexOf("\n\n")) >= 0) {
@@ -287,8 +294,8 @@ export async function* parseSSE(stream) {
         const parsed = parseRawSSEBlock(raw);
         if (parsed) yield parsed;
       }
+      if (done) break;
     }
-    buffer += decoder.decode().replace(/\r\n/g, "\n");
     if (buffer.trim()) {
       const parsed = parseRawSSEBlock(buffer);
       if (parsed) yield parsed;

@@ -31,10 +31,10 @@ export function clampEffort(effort, levels, fallback) {
  * @returns {{ modelKey, modelItemKey, modelName, effort, prompt, itemId, agentMode, modeId, conversationMode, modelExtraParams }}
  */
 export async function normalize({ model, messages, reasoning, defaultEffort }) {
+  const prompt = messagesToPrompt(messages);
   const { key: modelKey, model: info } = await resolveModel(model);
   const rawEffort = reasoning ?? info?.defaultLevel ?? defaultEffort ?? 5;
   const effort = clampEffort(rawEffort, info?.levels, info?.defaultLevel);
-  const prompt = messagesToPrompt(messages);
   return {
     modelKey,
     modelItemKey: info?.modelItemKey ?? modelKey,
@@ -99,6 +99,7 @@ export async function* run({
   _markSuccess = markAccountSuccess,
   _markFailure = markAccountFailure,
 }) {
+  signal?.throwIfAborted();
   const candidates = account ? [account] : _getCandidates();
   if (!candidates.length) {
     yield {
@@ -221,7 +222,7 @@ export async function* run({
  * 预读流前事件以尽早拿到 SSE_ACK 的 conversationId（用于会话复用时写入响应头），
  * 并返回一个无损重放已缓冲事件的异步生成器。
  */
-export async function peekConversationMeta(events) {
+export async function peekConversationMeta(events, { signal } = {}) {
   const iter = events[Symbol.asyncIterator]();
   const buffered = [];
   let conversationId = "";
@@ -238,12 +239,32 @@ export async function peekConversationMeta(events) {
       break;
     }
   }
+  // 预读先于 HTTP 响应写入，客户端可能在重放开始前就断开。
+  let closing;
+  const close = () => {
+    signal?.removeEventListener("abort", onAbort);
+    closing ??= Promise.resolve().then(() => iter.return?.());
+    return closing;
+  };
+  const onAbort = () => {
+    close().catch(() => {});
+  };
+  if (signal?.aborted) {
+    await close();
+    signal.throwIfAborted();
+  }
+  signal?.addEventListener("abort", onAbort, { once: true });
+
   async function* replay() {
-    for (const ev of buffered) yield ev;
-    while (true) {
-      const step = await iter.next();
-      if (step.done) break;
-      yield step.value;
+    try {
+      for (const ev of buffered) yield ev;
+      while (true) {
+        const step = await iter.next();
+        if (step.done) break;
+        yield step.value;
+      }
+    } finally {
+      await close();
     }
   }
   return { conversationId, events: replay() };

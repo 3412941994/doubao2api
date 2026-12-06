@@ -168,6 +168,19 @@ test("parseSSE: 兼容 CRLF 和流结尾残余帧", async () => {
   assert.deepEqual(events[1].data, { text: "尾段" });
 });
 
+test("parseSSE: 分帧兼容跨块 CRLF 和 CR，并保留纯文本增量空格", async () => {
+  const input = streamOf([
+    "event: CHUNK_DELTA\r", "\ndata:  尾随空格 \r", "\n\r", "\n",
+    "event: CHUNK_DELTA\rdata:下一行\r\r",
+  ]);
+  const events = [];
+  for await (const event of parseSSE(input)) events.push(event);
+  assert.deepEqual(events, [
+    { event: "CHUNK_DELTA", data: " 尾随空格 " },
+    { event: "CHUNK_DELTA", data: "下一行" },
+  ]);
+});
+
 test("consumeSSEEvents: 完整拼接 STREAM_CHUNK + CHUNK_DELTA 并过滤思考子块", async () => {
   async function* fakeEvents() {
     // 思考块（应过滤）

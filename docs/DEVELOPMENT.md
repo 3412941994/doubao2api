@@ -171,10 +171,10 @@ doubao2api/
 ```jsonc
 {
   "savedAt": 1794587206947,
-  "models": [{ "key": "person-deepseek-v4-1-flash-261017", "name": "DeepSeek V4.1 Flash", "levels": [3,4,5,6,7], "defaultLevel": 5 }]
+  "models": [{ "key": "person-deepseek-v4-1-flash-261017", "name": "DeepSeek V4.1 Flash", "itemId": 10001, "levels": [3,4,5,6,7], "defaultLevel": 5 }]
 }
 ```
-缓存 10 分钟，接口挂了回退 `BUILTIN_MODELS`。
+进程首次查询时加载磁盘缓存，之后有效期内从内存读取。缓存有效期为 10 分钟。并发刷新共享同一次上游请求，上游失败时回退 `BUILTIN_MODELS`。
 
 ### 3.5 `config.json` — 配置覆盖
 
@@ -455,12 +455,9 @@ STREAM_CHUNK.data.patch_op[]
 
 ### 6.3 会话策略
 
-**每次请求新建一个豆包会话**（无状态）。
+默认每次请求新建临时会话，将客户端传入的历史消息拼入请求。客户端可通过 `x-doubao-conversation-id: new` 新建可复用会话，后续请求提交响应头返回的 ID。
 
-- 优点：并发安全、不污染客户端会话、和 OpenAI 无状态语义一致
-- 代价：历史上下文要重复传（和 OpenAI 原生行为一样，不算亏）
-
-如果要改成复用会话，需要维护 `hash(messages) → conversation_id` 映射，注意分支（regen / 编辑重发）会串。
+HTTP 响应提前关闭时，服务取消整条对话链路并释放账号并发槽。流式转发遇到写入背压时等待 `drain`，会话预读阶段已取得的上游流也会随取消关闭。
 
 ---
 
@@ -576,11 +573,11 @@ node scripts/shot-admin.mjs docs/screenshots/mobile.png   8787 "#/overview" 390 
 ### 8.5 跑测试
 
 ```bash
-node --test test/          # 全部
+node --test                    # 全部
 node --test test/users.test.js   # 单个
 ```
 
-测试用临时 `DOB_DATA_DIR`，不会污染真实 `data/`。当前 48 个用例，改核心逻辑请同步补测试。
+测试用临时 `DOB_DATA_DIR`。HTTP 回归通过本机端口请求网关，豆包上游由测试模拟，覆盖三套协议、SSE 背压和客户端断开后释放账号并发槽。改核心逻辑请同步补测试。
 
 ### 8.6 加一个新模型能力（例如图片输入）
 
@@ -655,7 +652,7 @@ node --test test/users.test.js   # 单个
 
 接手后按顺序确认：
 
-- [ ] `node --test test/` 全绿（应该 48 个）
+- [ ] `npm test` 全绿
 - [ ] `node src/index.js` 能起来，终端打印 `服务已启动`
 - [ ] `curl http://127.0.0.1:8787/health` 返回 `{"ok":true,...}`
 - [ ] 浏览器打开 `http://127.0.0.1:8787/`，能用 `data/users.json` 里的账号登录
@@ -690,7 +687,7 @@ node cli/dob.js key
 node cli/dob.js login
 
 # 测试
-node --test test/
+node --test
 
 # 截图
 DOB_SHOT_PASS=xxx node scripts/shot-admin.mjs out.png 8787 "#/overview" 1100 1150

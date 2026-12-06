@@ -51,7 +51,7 @@ export async function handleChatCompletions(
 
   if (stream) {
     if (keepConversation && !resolvedCid) {
-      const peeked = await peekConversationMeta(events);
+      const peeked = await peekConversationMeta(events, { signal });
       resolvedCid = peeked.conversationId;
       events = peeked.events;
     }
@@ -71,10 +71,10 @@ export async function handleChatCompletions(
           if (ev.type === "reasoning") {
             const deltaText = reasoningSent ? `\n${ev.text}` : ev.text;
             reasoningSent = true;
-            fullReasoning += deltaText;
+            if (includeUsage) fullReasoning += deltaText;
             yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: { reasoning_content: deltaText } }))}\n\n`;
           } else if (ev.type === "text") {
-            fullText += ev.text;
+            if (includeUsage) fullText += ev.text;
             yield `data: ${JSON.stringify(makeChunk({ id, model: responseModel, created, delta: { content: ev.text } }))}\n\n`;
           } else if (ev.type === "error") {
             yield `data: ${JSON.stringify({ error: { message: ev.message, type: "upstream_error", code: ev.code ?? null } })}\n\n`;

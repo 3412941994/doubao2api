@@ -16,7 +16,7 @@
     "doctor": "node cli/dob.js doctor",
     "models": "node cli/dob.js models",
     "key": "node cli/dob.js key",
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "keywords": [
     "doubao",
