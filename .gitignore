@@ -1,0 +1,15 @@
+# 运行期凭证与构建产物，绝对不要提交
+data/
+dist/
+.tmp/
+
+# 依赖
+node_modules/
+
+# 日志
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

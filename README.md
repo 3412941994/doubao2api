@@ -1,0 +1,254 @@
+# doubao2api
+
+> **零依赖 Node.js（ESM）多协议 AI 模型网关**：将**豆包工作（DoubaoWork）**内置的豆包模型及 DeepSeek、Kimi、GLM、Qwen 等第三方大模型，统一转换为标准的 **OpenAI** 与 **Anthropic** 接口对外提供服务，并自带网页管理台（用户鉴权、豆包 App 扫码绑定、多账号调度池与 API Key 配额管理）。
+
+```text
+客户端（Cherry Studio / Claude Code / OpenAI SDK）
+   │  Bearer / x-api-key
+   ▼
+doubao2api（/v1/chat/completions · /v1/responses · /v1/messages）
+   │  多账号池路由 + 并发信号量 + 故障自动切号
+   ▼
+豆包服务端（www.doubao.com）
+```
+
+---
+
+## 项目用途
+
+很多客户端与开发工具（如 Cherry Studio、ChatBox、LobeChat、Claude Code、OpenAI Agents SDK）仅支持标准 OpenAI 或 Anthropic 协议。`doubao2api` 的作用是：
+
+1. **三套主流协议一站兼容**：一套服务同时暴露 `POST /v1/chat/completions`（OpenAI Chat）、`POST /v1/responses`（OpenAI Responses）、`POST /v1/messages`（Anthropic Messages）与 `GET /v1/models`，均支持流式（SSE）与非流式。
+2. **零第三方依赖**：`package.json` 的 `dependencies` 为 `{}`，仅基于 Node.js（≥ 20）内置模块与原生 `fetch`，无需 `npm install` 即可运行。
+3. **开箱即用的 Web 管理台**：纯静态 SPA 极简浅色界面，提供调用趋势图、豆包 App 网页扫码绑定、多账号积分/轮询调度、API Key 每日额度控制、多用户角色权限管理。
+4. **生产可用特性**：单账号并发信号量防风控、首字前指数退避重试与故障自动切号、实时积分探测、`SSE_REPLY_END` 提前收尾降延迟、三协议 Token 估算与 `stream_options.include_usage`、默认自动清理临时会话（不污染豆包工作历史记录）。
+
+| 桌面端管理台（API Key 与接入指引） | 移动端自适应视图 |
+|---|---|
+| ![桌面端管理台](docs/screenshots/keys.png) | ![移动端视图](docs/screenshots/mobile.png) |
+
+---
+
+## 支持协议与可用模型
+
+### 接口端点
+
+| 协议 | 端点 | 典型客户端 |
+|---|---|---|
+| **OpenAI Chat Completions** | `POST /v1/chat/completions` | Cherry Studio、ChatBox、LobeChat、NextChat |
+| **OpenAI Responses** | `POST /v1/responses` | 新版 OpenAI SDK / Agents SDK |
+| **Anthropic Messages** | `POST /v1/messages` | Claude Code、Claude SDK、各类 Anthropic 客户端 |
+| **模型列表 / 健康检查** | `GET /v1/models`、`GET /health` | 各类客户端与容器探针 |
+
+### 模型列表（运行时自动从上游拉取，失败时回退内置表）
+
+| `model` / `model_item_key` | 名称 | 推理档位 | 说明 |
+|---|---|---|---|
+| `person-deepseek-v4-1-flash-261017` | DeepSeek V4.1 Flash | 3/4/5/6/7 | 默认模型（工作模式） |
+| `person-deepseek-v4-pro-ga-260813` | DeepSeek V4 Pro | 3/4/5/6/7 | 第三方模型 |
+| `person-kimi-k3-1-pro-261111` | Kimi K3.1 Pro | 3/4/5/6/7 | 第三方模型 |
+| `person-kimi-k3-1-pro-highspeed-261111` | Kimi K3.1 Pro 高速 | 3/4/5/6/7 | 第三方模型 |
+| `person-kimi-k3-261111` | Kimi K3 | 3/4/5/6/7 | 第三方模型 |
+| `person-glm-5-3-261111` | GLM 5.3 | 3/5/7 | 第三方模型 |
+| `person-glm-5-3-flash-261111` | GLM 5.3 Flash | 3/5/7 | 第三方模型 |
+| `person-qwen4-max` / `person-qwen3-8-max` / `person-qwen3-8-flash` | Qwen 系列 | 3/5/6 | 第三方模型 |
+| `5` | 豆包 2.1 Pro | 3/4/5 | 豆包主力模型 |
+| `seed-lite-7b` | 豆包 2.1 Lite | 3/4/5 | 轻量模型 |
+| `9` | 自动 | 3/4/5 | 上游自动路由 |
+| `doubao-fast` / `doubao-expert` | 豆包极速 / 豆包专家 | 0 | 普通对话模式（不注入办公人设） |
+
+`model` 字段支持精确 key、显示名与别名（`deepseek` / `kimi` / `glm` / `qwen` / `doubao` / `auto` / `fast` / `expert`）。
+
+> **服务端会话复用（可选）**：在请求头携带 `x-doubao-conversation-id: new`（创建可复用会话）或传入响应头返回的 `x-doubao-conversation-id: <cid>` 即可在豆包服务端延续多轮上下文；复用模式下会自动跳过临时会话删除。
+
+---
+
+## 部署流程
+
+### 环境要求
+
+- **运行环境**（二选一）：Node.js **>= 20**（推荐 Node.js 22 LTS）或 **Docker + Docker Compose**
+- **网络环境**：服务器需能正常访问 `https://www.doubao.com` 与 `https://accounts.doubao.com`（建议使用中国大陆网络环境）
+- **单实例约束**：内部采用 `data/*.json` + 进程内缓存存储，**仅运行单个进程实例**（请勿使用 PM2 cluster 多进程模式）
+
+### 方式一：本地 / 服务器直接运行（最简）
+
+```bash
+# 1. 拉取代码
+git clone https://github.com/3412941994/doubao2api.git
+cd doubao2api
+
+# 2. 启动服务（无需 npm install，零依赖）
+node src/index.js
+# 如需局域网/公网监听：DOB_HOST=0.0.0.0 DOB_PORT=8787 node src/index.js
+```
+
+### 方式二：Docker Compose 部署（推荐生产使用）
+
+仓库自带 [Dockerfile](Dockerfile) 与 [docker-compose.yml](docker-compose.yml)，数据通过 `./data:/app/data` 卷持久化：
+
+```bash
+# 1. 拉取代码
+git clone https://github.com/3412941994/doubao2api.git
+cd doubao2api
+
+# 2. 构建并后台启动
+docker compose up -d --build
+
+# 3. 查看首次启动日志（获取随机生成的 admin 初始密码与默认 API Key）
+docker compose logs -f
+```
+
+### 方式三：Linux `systemd` 常驻 + Nginx 反向代理 HTTPS
+
+仓库提供现成模板：[deploy/doubao2api.service](deploy/doubao2api.service) 与 [deploy/nginx.conf.example](deploy/nginx.conf.example)：
+
+```bash
+# 1. 部署到 /opt/doubao2api
+git clone https://github.com/3412941994/doubao2api.git /opt/doubao2api
+
+# 2. 注册并启动 systemd 服务
+cp /opt/doubao2api/deploy/doubao2api.service /etc/systemd/system/doubao2api.service
+systemctl daemon-reload
+systemctl enable --now doubao2api
+
+# 3. 查看首次启动日志（获取 admin 初始密码）
+journalctl -u doubao2api -n 50 --no-pager
+
+# 4. 可选：配置 Nginx 反代（已关闭 proxy_buffering 以保证 SSE 流式响应不卡顿）
+cp /opt/doubao2api/deploy/nginx.conf.example /etc/nginx/conf.d/doubao2api.conf
+# 编辑 server_name 为你的域名后执行：
+nginx -t && systemctl reload nginx
+```
+
+> 更多细节（权限加固、防火墙、无损升级、备份与故障排查）见完整部署文档 **[docs/DEPLOY.md](docs/DEPLOY.md)**。
+
+---
+
+## 初始化与使用步骤
+
+### 1. 保存管理员初始密码
+首次启动会自动创建 `admin` 账号和默认 API Key，并在终端打印一次性随机密码：
+
+```text
+  ┌──────────────────────────────────────────────┐
+  │  已创建管理员账号（仅显示这一次，请立即保存） │
+  ├──────────────────────────────────────────────┤
+  │  用户名: admin                              │
+  │  密  码: <首次启动打印的14位随机密码>         │
+  └──────────────────────────────────────────────┘
+```
+
+### 2. 登录管理台并扫码绑定豆包账号
+1. 浏览器访问 `http://<服务器地址>:8787/`，使用 `admin` 登录。
+2. 进入 **「账号」** 页面 → 点击 **「扫码绑定」**。
+3. 使用手机 **豆包 App**（对话 → 右下角 **+** → **扫一扫**）扫码确认登录。
+4. 可绑定多个豆包账号，并在「账号」页切换调度策略（**积分优先** / **轮询调度** / **手动指定**）、刷新实时积分或恢复失效账号。
+
+### 3. 生成 API Key 并运行自检
+1. 在 **「API Key」** 页面点击 **「生成新 Key」**（可配置每日请求额度，明文仅显示一次）。
+2. 在服务器终端运行自检确认一切就绪：
+   ```bash
+   node cli/dob.js doctor
+   # Docker 部署可执行：docker exec -it doubao2api node cli/dob.js doctor
+   ```
+
+### 4. 客户端接入示例
+
+**OpenAI Chat（流式 + usage）**：
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer sk-dob-YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"person-deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"你好"}],"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+**Anthropic Messages（Claude Code / SDK）**：
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+export ANTHROPIC_AUTH_TOKEN="sk-dob-YOUR_API_KEY"
+```
+
+**OpenAI Responses**：
+```bash
+curl http://127.0.0.1:8787/v1/responses \
+  -H "Authorization: Bearer sk-dob-YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"person-deepseek-v4-1-flash-261017","input":"你好"}'
+```
+
+---
+
+## 环境变量配置
+
+优先级：**环境变量 > `data/config.json` > 默认值**
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `DOB_HOST` | `127.0.0.1` | 监听地址；容器或局域网/公网直接访问改 `0.0.0.0` |
+| `DOB_PORT` | `8787` | 监听端口 |
+| `DOB_DATA_DIR` | `./data` | 运行期数据目录（含账号、用户、Key、模型缓存） |
+| `DOB_DEFAULT_MODEL` | `person-deepseek-v4-1-flash-261017` | 未指定 `model` 时的默认模型 |
+| `DOB_REASONING` | `5` | 默认推理档位（自动对齐模型支持档位） |
+| `DOB_AUTO_DELETE_CONVERSATION` | `true` | 对话结束后自动清理豆包侧临时会话 |
+| `DOB_MAX_CONCURRENCY` | `1` | 单账号最大并发数（按账号粒度信号量限流，防风控） |
+| `DOB_MAX_RETRIES` | `2` | 频控/网络抖动在首字前的最大指数退避重试次数 |
+| `DOB_TIMEOUT_MS` | `300000` | 单次上游请求超时（毫秒） |
+| `DOB_KEEPALIVE_MS` | `1800000` | 豆包登录态保活探测间隔（毫秒，`0` 关闭） |
+| `DOB_LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
+
+---
+
+## 常用命令与测试
+
+```bash
+npm start                 # 启动服务（node src/index.js）
+npm run dev               # 开发模式热重启（node --watch src/index.js）
+npm run doctor            # 自检：账号 / 登录态 / 积分 / 模型 / API Key / 用户
+npm run models            # 列出当前可用模型与推理档位
+npm run key               # 命令行快速生成一个 API Key
+npm test                  # 运行全部 63 个单元测试（node --test test/）
+node cli/dob.js login     # 备用：从本机豆包客户端 CDP 调试端口导入凭证
+```
+
+---
+
+## 目录结构
+
+```text
+doubao2api/
+├── src/
+│   ├── index.js              服务入口、首次初始化与账号保活
+│   ├── server.js             HTTP 路由、鉴权与静态托管
+│   ├── config.js             环境变量与运行配置加载
+│   ├── auth/                 管理台会话、豆包扫码、CookieJar
+│   ├── store/                原子 JSON 存储（用户、账号池、API Key）
+│   ├── protocols/            OpenAI Chat / Responses / Anthropic 协议适配与切号
+│   ├── upstream/             上游客户端、错误分类、并发信号量、SSE 解析与模型路由
+│   └── translate/            请求拍平与响应/Token 估算构造
+├── public/                   纯原生静态管理台（HTML / CSS / ESM JS）
+├── cli/dob.js                CLI 自检、模型查看、生 Key 与备用 CDP 导入
+├── deploy/                   systemd 服务单元与 Nginx 反代配置模板
+├── docs/                     部署指南、协议逆向记录与架构文档
+├── test/                     node:test 单元测试套件
+├── Dockerfile                Node 22 Alpine 容器镜像定义
+└── docker-compose.yml        Compose 编排配置
+```
+
+---
+
+## 文档导航
+
+- 部署运维手册：[docs/DEPLOY.md](docs/DEPLOY.md)
+- 上游协议与抓包实测记录：[docs/DESIGN.md](docs/DESIGN.md)
+- 开发者架构与踩坑指南：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
+- 演进路线规划：[docs/ROADMAP.md](docs/ROADMAP.md)
+- 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
+
+---
+
+## 注意事项
+
+- 本项目通过豆包客户端同款接口访问模型，**非官方 API**，调用会消耗对应豆包账号额度，请勿用于高频商业滥用或绑定企业敏感账号。
+- 所有登录 Cookie、用户密码哈希与 API Key 哈希均保存在本地 `data/` 目录（已在 `.gitignore` 中排除），**切勿提交到公开仓库或外发**。
+- 代码层面发现**上游接口不校验 `a_bogus` 签名**且需在轮询扫码时剔除 `passport_csrf*`、建会话时将 `last_message_index` 设为 `null`，如未来上游接口升级，可先运行 `npm run doctor` 排查。

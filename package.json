@@ -1,0 +1,32 @@
+{
+  "name": "doubao2api",
+  "version": "0.4.0",
+  "description": "把豆包工作（DoubaoWork）里的模型以 OpenAI / Anthropic 协议对外提供，带登录系统、扫码绑定与 API Key 管理台",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "doubao2api": "./cli/dob.js",
+    "dob": "./cli/dob.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "doctor": "node cli/dob.js doctor",
+    "models": "node cli/dob.js models",
+    "key": "node cli/dob.js key",
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "doubao",
+    "openai",
+    "anthropic",
+    "claude",
+    "proxy",
+    "deepseek",
+    "llm"
+  ],
+  "license": "MIT",
+  "dependencies": {}
+}

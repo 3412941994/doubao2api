@@ -1,0 +1,239 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { messagesToPrompt, contentToText, resolveReasoningEffort } from "../src/translate/request.js";
+import { makeChunk, makeCompletion, makeModelList, makeError } from "../src/translate/response.js";
+import { parseSSE, consumeSSEEvents, buildCompletionBody } from "../src/upstream/completion.js";
+import { BUILTIN_MODELS } from "../src/upstream/models.js";
+import { buildQuery } from "../src/upstream/params.js";
+
+// ---------- 请求转换 ----------
+
+test("contentToText: 字符串直通", () => {
+  assert.equal(contentToText("hello"), "hello");
+});
+
+test("contentToText: 多模态数组只取文本", () => {
+  const c = [
+    { type: "text", text: "看这张图" },
+    { type: "image_url", image_url: { url: "http://x/y.png" } },
+  ];
+  assert.equal(contentToText(c), "看这张图\n[图片]");
+});
+
+test("messagesToPrompt: 单轮", () => {
+  const p = messagesToPrompt([{ role: "user", content: "你好" }]);
+  assert.equal(p, "你好");
+});
+
+test("messagesToPrompt: system + 历史 + 当前", () => {
+  const p = messagesToPrompt([
+    { role: "system", content: "你是助手" },
+    { role: "user", content: "1+1" },
+    { role: "assistant", content: "2" },
+    { role: "user", content: "2+2" },
+  ]);
+  assert.match(p, /\[系统指令\]\n你是助手/);
+  assert.match(p, /\[对话历史\]/);
+  assert.match(p, /用户：1\+1/);
+  assert.match(p, /助手：2/);
+  assert.ok(p.endsWith("2+2"));
+});
+
+test("messagesToPrompt: 空 messages 抛错", () => {
+  assert.throws(() => messagesToPrompt([]), /不能为空/);
+});
+
+test("messagesToPrompt: 只有 system 抛错", () => {
+  assert.throws(() => messagesToPrompt([{ role: "system", content: "x" }]), /没有用户消息/);
+});
+
+test("resolveReasoningEffort: 字符串与数字", () => {
+  assert.equal(resolveReasoningEffort({ reasoning_effort: "low" }), 3);
+  assert.equal(resolveReasoningEffort({ reasoning_effort: "high" }), 7);
+  assert.equal(resolveReasoningEffort({ reasoning_effort: 5 }), 5);
+  assert.equal(resolveReasoningEffort({}), null);
+});
+
+// ---------- 响应构造 ----------
+
+test("makeChunk: 结构符合 OpenAI", () => {
+  const c = makeChunk({ id: "x", model: "m", created: 1, delta: { content: "hi" } });
+  assert.equal(c.object, "chat.completion.chunk");
+  assert.equal(c.choices[0].delta.content, "hi");
+  assert.equal(c.choices[0].finish_reason, null);
+});
+
+test("makeCompletion: 结构符合 OpenAI", () => {
+  const c = makeCompletion({ id: "x", model: "m", created: 1, content: "hi" });
+  assert.equal(c.object, "chat.completion");
+  assert.equal(c.choices[0].message.role, "assistant");
+  assert.equal(c.choices[0].message.content, "hi");
+  assert.equal(c.choices[0].finish_reason, "stop");
+  assert.ok(c.usage);
+});
+
+test("makeModelList: 映射模型", () => {
+  const r = makeModelList([{ key: "person-deepseek-v4-1-flash-261017", name: "DeepSeek V4.1 Flash" }]);
+  assert.equal(r.object, "list");
+  assert.equal(r.data[0].id, "person-deepseek-v4-1-flash-261017");
+  assert.equal(r.data[0].owned_by, "third-party");
+});
+
+test("makeError: 结构符合 OpenAI", () => {
+  const e = makeError("boom", { status: 400 });
+  assert.equal(e.status, 400);
+  assert.equal(e.body.error.message, "boom");
+});
+
+// ---------- SSE 解析 ----------
+
+function streamOf(chunks) {
+  return new ReadableStream({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(new TextEncoder().encode(c));
+      controller.close();
+    },
+  });
+}
+
+test("parseSSE: 基本事件", async () => {
+  const s = streamOf(['id: 0\nevent: SSE_HEARTBEAT\ndata: {}\n\n', 'id: 1\nevent: STREAM_CHUNK\ndata: {"a":1}\n\n']);
+  const events = [];
+  for await (const e of parseSSE(s)) events.push(e);
+  assert.equal(events.length, 2);
+  assert.equal(events[0].event, "SSE_HEARTBEAT");
+  assert.deepEqual(events[1].data, { a: 1 });
+});
+
+test("parseSSE: 跨 chunk 断开也能拼回", async () => {
+  const s = streamOf(["event: STREAM_CHUNK\nda", 'ta: {"text":"你"}\n\n']);
+  const events = [];
+  for await (const e of parseSSE(s)) events.push(e);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].data, { text: "你" });
+});
+
+test("parseSSE: 忽略空 data", async () => {
+  const s = streamOf(["event: X\n\n", "event: Y\ndata: 1\n\n"]);
+  const events = [];
+  for await (const e of parseSSE(s)) events.push(e);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, "Y");
+});
+
+// ---------- 参数 ----------
+
+test("buildQuery: 带上设备信息，去掉空值", () => {
+  const q = buildQuery({ deviceId: "123", webId: "456", webTabId: "789" }, { msToken: "tok" });
+  assert.match(q, /device_id=123/);
+  assert.match(q, /fp=verify_123/);
+  assert.match(q, /web_id=456/);
+  assert.match(q, /msToken=tok/);
+  assert.doesNotMatch(q, /undefined/);
+  assert.doesNotMatch(q, /null/);
+});
+
+// ---------- 内置模型表 ----------
+
+test("BUILTIN_MODELS: 含 DeepSeek V4.1 Flash", () => {
+  const ds = BUILTIN_MODELS.find((m) => m.key === "person-deepseek-v4-1-flash-261017");
+  assert.ok(ds);
+  assert.equal(ds.name, "DeepSeek V4.1 Flash");
+  assert.equal(ds.itemId, 10001);
+  assert.ok(ds.levels.includes(5));
+});
+
+test("buildCompletionBody: 正确设置 itemId、agent_mode 与 extra_params", () => {
+  const ds = buildCompletionBody({
+    text: "hi",
+    modelKey: "person-deepseek-v4-1-flash-261017",
+    reasoningEffort: 4,
+    modelExtraParams: { memory_profile: "300k_230", total_window_size: "300000" },
+  });
+  assert.equal(ds.option.need_deep_think, 10001);
+  assert.equal(ds.option.agent_mode, 1);
+  assert.equal(ds.option.model_config.model_extra_params.total_window_size, "300000");
+  assert.equal(ds.option.aggregate_params.conversation_mode, "office");
+
+  const auto = buildCompletionBody({ text: "hi", modelKey: "9", reasoningEffort: 4 });
+  assert.equal(auto.option.need_deep_think, 9);
+});
+
+test("parseSSE: 兼容 CRLF 和流结尾残余帧", async () => {
+  const s = streamOf(['event: CHUNK_DELTA\r\ndata: {"text":"第一段"}\r\n\r\nevent: CHUNK_DELTA\r\ndata: {"text":"尾段"}']);
+  const events = [];
+  for await (const e of parseSSE(s)) events.push(e);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[0].data, { text: "第一段" });
+  assert.deepEqual(events[1].data, { text: "尾段" });
+});
+
+test("consumeSSEEvents: 完整拼接 STREAM_CHUNK + CHUNK_DELTA 并过滤思考子块", async () => {
+  async function* fakeEvents() {
+    // 思考块（应过滤）
+    yield {
+      event: "STREAM_CHUNK",
+      data: {
+        patch_op: [{
+          patch_object: 1,
+          patch_value: {
+            content_block: [{
+              block_type: 10000,
+              block_id: "think-sub",
+              parent_id: "think-root",
+              content: { text_block: { text: "内部思考不应输出" } },
+              is_finish: false,
+            }],
+          },
+        }],
+      },
+    };
+    yield { event: "CHUNK_DELTA", data: { text: "思考阶段的delta也不应输出" } };
+    // 正文块开始
+    yield {
+      event: "STREAM_CHUNK",
+      data: {
+        patch_op: [{
+          patch_object: 1,
+          patch_value: {
+            content_block: [{
+              block_type: 10000,
+              block_id: "main-1",
+              content: { text_block: { text: "你好，" } },
+              is_finish: false,
+            }],
+          },
+        }],
+      },
+    };
+    // 后续正文 CHUNK_DELTA
+    yield { event: "CHUNK_DELTA", data: { text: "这是一段完整的" } };
+    yield { event: "CHUNK_DELTA", data: { text: "测试回复。" } };
+    // 正文结束
+    yield {
+      event: "STREAM_CHUNK",
+      data: {
+        patch_op: [{
+          patch_object: 1,
+          patch_value: {
+            content_block: [{
+              block_type: 10000,
+              block_id: "main-1",
+              content: { text_block: {} },
+              is_finish: true,
+            }],
+          },
+        }],
+      },
+    };
+  }
+
+  let text = "";
+  let ended = false;
+  for await (const ev of consumeSSEEvents(fakeEvents())) {
+    if (ev.type === "text") text += ev.text;
+    if (ev.type === "end") ended = true;
+  }
+  assert.equal(text, "你好，这是一段完整的测试回复。");
+  assert.equal(ended, true);
+});

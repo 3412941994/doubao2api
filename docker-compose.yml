@@ -1,0 +1,30 @@
+services:
+  doubao2api:
+    build: .
+    image: doubao2api:0.4.0
+    container_name: doubao2api
+    restart: unless-stopped
+    ports:
+      # 建议生产环境绑定 127.0.0.1:8787:8787 并通过 Nginx/Caddy 反代提供 HTTPS
+      - "8787:8787"
+    volumes:
+      # 持久化运行期数据（用户、豆包账号、API Key、配置）
+      - ./data:/app/data
+    environment:
+      DOB_HOST: "0.0.0.0"
+      DOB_PORT: "8787"
+      DOB_DATA_DIR: "/app/data"
+      # 默认模型与推理档位
+      DOB_DEFAULT_MODEL: "person-deepseek-v4-1-flash-261017"
+      DOB_REASONING: "5"
+      # 对话结束后自动清理豆包侧临时会话（true=开启，false=保留）
+      DOB_AUTO_DELETE_CONVERSATION: "true"
+      # 单账号最大并发数与可重试错误最大退避重试次数
+      DOB_MAX_CONCURRENCY: "1"
+      DOB_MAX_RETRIES: "2"
+      # 账号保活间隔（毫秒，默认 30 分钟；0=关闭）
+      DOB_KEEPALIVE_MS: "1800000"
+      # 单次请求超时（毫秒，默认 5 分钟）
+      DOB_TIMEOUT_MS: "300000"
+      DOB_LOG_LEVEL: "info"
+      TZ: "Asia/Shanghai"

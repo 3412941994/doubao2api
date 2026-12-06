@@ -1,0 +1,27 @@
+[Unit]
+Description=doubao2api - DoubaoWork OpenAI/Anthropic API Gateway
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/doubao2api
+ExecStart=/usr/bin/node /opt/doubao2api/src/index.js
+Restart=always
+RestartSec=3
+
+# 生产环境建议监听 127.0.0.1 并配合 Nginx/Caddy 反代；如需直接对外访问可改为 0.0.0.0
+Environment=NODE_ENV=production
+Environment=DOB_HOST=127.0.0.1
+Environment=DOB_PORT=8787
+Environment=DOB_AUTO_DELETE_CONVERSATION=true
+Environment=DOB_MAX_CONCURRENCY=1
+Environment=DOB_MAX_RETRIES=2
+Environment=DOB_LOG_LEVEL=info
+Environment=TZ=Asia/Shanghai
+
+# 安全加固（如以非 root 用户运行请修改 User/Group 并确保对 /opt/doubao2api/data 有写权限）
+# User=www-data
+# Group=www-data
+
+[Install]
+WantedBy=multi-user.target

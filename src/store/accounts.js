@@ -1,0 +1,307 @@
+/**
+ * 账号存储与多账号调度池。
+ *
+ * 一个账号 = 一份 cookie + 一份设备指纹 + 状态与积分元数据。
+ * 支持多账号路由策略：
+ *   - credits     积分高优先（未查积分排后，同分按 lastUsedAt 最早优先）
+ *   - round_robin 轮询（按 lastUsedAt 最早优先）
+ *   - manual      手动指定（仅使用 activeId）
+ */
+import { randomUUID } from "node:crypto";
+import { readStore, mutateStore } from "./db.js";
+
+const STORE = "accounts";
+export const STRATEGIES = ["credits", "round_robin", "manual"];
+const DEFAULT_STRATEGY = "credits";
+
+function init() {
+  return { accounts: [], activeId: null, strategy: DEFAULT_STRATEGY };
+}
+
+function normalizeStrategy(s) {
+  return STRATEGIES.includes(s) ? s : DEFAULT_STRATEGY;
+}
+
+/** 兼容存量 accounts.json，读取时为缺失字段补齐默认值 */
+function normalizeAccount(a) {
+  if (!a || typeof a !== "object") return a;
+  return {
+    ...a,
+    status: a.status === "invalid" || a.status === "exhausted" ? a.status : "ok",
+    lastError: a.lastError ?? null,
+    lastCheckedAt: a.lastCheckedAt ?? null,
+    credits: typeof a.credits === "number" && Number.isFinite(a.credits) ? a.credits : null,
+    creditsUpdatedAt: a.creditsUpdatedAt ?? null,
+    creditsNote: a.creditsNote ?? null,
+    lastUsedAt: Number.isFinite(Number(a.lastUsedAt)) ? Number(a.lastUsedAt) : 0,
+    requests: Number.isFinite(Number(a.requests)) ? Number(a.requests) : 0,
+    failures: Number.isFinite(Number(a.failures)) ? Number(a.failures) : 0,
+  };
+}
+
+function isUsableAccount(a) {
+  return (
+    a &&
+    a.status === "ok" &&
+    Array.isArray(a.cookies) &&
+    a.cookies.length > 0 &&
+    Boolean(a.identity?.deviceId)
+  );
+}
+
+export function getStrategy() {
+  const state = readStore(STORE, init);
+  return normalizeStrategy(state.strategy);
+}
+
+export function setStrategy(strategy) {
+  if (!STRATEGIES.includes(strategy)) {
+    throw new Error(`不支持的调度策略：${strategy}（可选：${STRATEGIES.join(" / ")}）`);
+  }
+  mutateStore(STORE, init, (state) => {
+    state.strategy = strategy;
+    return state;
+  });
+  return strategy;
+}
+
+export function listAccounts() {
+  const { accounts = [], activeId } = readStore(STORE, init);
+  return accounts.map((raw) => {
+    const a = normalizeAccount(raw);
+    return { ...a, active: a.id === activeId, cookies: undefined };
+  });
+}
+
+export function getActiveAccount() {
+  const { accounts = [], activeId } = readStore(STORE, init);
+  const found = accounts.find((a) => a.id === activeId) || accounts[0] || null;
+  return found ? normalizeAccount(found) : null;
+}
+
+export function getAccount(id) {
+  const { accounts = [] } = readStore(STORE, init);
+  const found = accounts.find((a) => a.id === id) || null;
+  return found ? normalizeAccount(found) : null;
+}
+
+/**
+ * 按当前路由策略返回可用于本次请求的候选账号列表（含完整 cookies）。
+ * 仅包含状态为 ok 且凭证完整的账号。
+ */
+export function getCandidateAccounts() {
+  const state = readStore(STORE, init);
+  const strategy = normalizeStrategy(state.strategy);
+  const normalized = (state.accounts || []).map(normalizeAccount);
+
+  if (strategy === "manual") {
+    const active = normalized.find((a) => a.id === state.activeId) || normalized[0] || null;
+    return active && isUsableAccount(active) ? [active] : [];
+  }
+
+  const usable = normalized.filter(isUsableAccount);
+  if (strategy === "round_robin") {
+    return usable.sort((a, b) => {
+      if (a.lastUsedAt !== b.lastUsedAt) return a.lastUsedAt - b.lastUsedAt;
+      return (a.createdAt || 0) - (b.createdAt || 0);
+    });
+  }
+
+  // credits: 已知积分优先且从高到低，未查积分排后，同分按 lastUsedAt 最早优先
+  return usable.sort((a, b) => {
+    const aKnown = a.credits !== null;
+    const bKnown = b.credits !== null;
+    if (aKnown !== bKnown) return aKnown ? -1 : 1;
+    if (aKnown && bKnown && a.credits !== b.credits) return b.credits - a.credits;
+    if (a.lastUsedAt !== b.lastUsedAt) return a.lastUsedAt - b.lastUsedAt;
+    return (a.createdAt || 0) - (b.createdAt || 0);
+  });
+}
+
+/** 积分与状态汇总（供管理台概览/账号页使用） */
+export function getCreditsSummary() {
+  const accounts = listAccounts();
+  let total = 0;
+  let knownCount = 0;
+  let okCount = 0;
+  let invalidCount = 0;
+  let exhaustedCount = 0;
+  for (const a of accounts) {
+    if (a.status === "ok") okCount++;
+    else if (a.status === "invalid") invalidCount++;
+    else if (a.status === "exhausted") exhaustedCount++;
+    if (typeof a.credits === "number" && Number.isFinite(a.credits)) {
+      total += a.credits;
+      knownCount++;
+    }
+  }
+  return {
+    total,
+    knownCount,
+    okCount,
+    invalidCount,
+    exhaustedCount,
+    totalCount: accounts.length,
+  };
+}
+
+export function upsertAccount({ id, name, cookies, identity, userInfo }) {
+  let saved = null;
+  mutateStore(STORE, init, (state) => {
+    state.strategy = normalizeStrategy(state.strategy);
+    const existing = id ? state.accounts.find((a) => a.id === id) : null;
+    if (existing) {
+      Object.assign(existing, {
+        name: name || existing.name,
+        cookies,
+        identity,
+        userInfo: userInfo || existing.userInfo,
+        updatedAt: Date.now(),
+        status: "ok",
+        lastError: null,
+      });
+      state.activeId = existing.id;
+      saved = normalizeAccount(existing);
+      return state;
+    }
+    const account = {
+      id: id || randomUUID(),
+      name: name || (userInfo?.name ? `${userInfo.name}` : `账号 ${state.accounts.length + 1}`),
+      cookies,
+      identity,
+      userInfo: userInfo || null,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      status: "ok",
+      lastError: null,
+      lastCheckedAt: null,
+      credits: null,
+      creditsUpdatedAt: null,
+      creditsNote: null,
+      lastUsedAt: 0,
+      requests: 0,
+      failures: 0,
+    };
+    state.accounts.push(account);
+    state.activeId = account.id;
+    saved = normalizeAccount(account);
+    return state;
+  });
+  return saved;
+}
+
+export function setActiveAccount(id) {
+  return mutateStore(STORE, init, (state) => {
+    if (!state.accounts.some((a) => a.id === id)) throw new Error("账号不存在");
+    state.activeId = id;
+    return state;
+  });
+}
+
+export function removeAccount(id) {
+  return mutateStore(STORE, init, (state) => {
+    state.accounts = state.accounts.filter((a) => a.id !== id);
+    if (state.activeId === id) state.activeId = state.accounts[0]?.id || null;
+    return state;
+  });
+}
+
+export function markAccountStatus(id, { status, error }) {
+  return mutateStore(STORE, init, (state) => {
+    const a = state.accounts.find((x) => x.id === id);
+    if (a) {
+      a.status = status;
+      a.lastError = error || null;
+      a.lastCheckedAt = Date.now();
+    }
+    return state;
+  });
+}
+
+export function markAccountSuccess(id) {
+  return mutateStore(STORE, init, (state) => {
+    const a = state.accounts.find((x) => x.id === id);
+    if (a) {
+      a.lastUsedAt = Date.now();
+      a.requests = (Number(a.requests) || 0) + 1;
+      a.status = "ok";
+      a.lastError = null;
+    }
+    return state;
+  });
+}
+
+export function markAccountFailure(id, err) {
+  return mutateStore(STORE, init, (state) => {
+    const a = state.accounts.find((x) => x.id === id);
+    if (!a) return state;
+    const now = Date.now();
+    a.failures = (Number(a.failures) || 0) + 1;
+    a.lastError = err?.message || String(err || "请求失败");
+    a.lastCheckedAt = now;
+    if (err?.kind === "auth") {
+      a.status = "invalid";
+    } else if (err?.kind === "exhausted") {
+      a.status = "exhausted";
+      a.credits = 0;
+      a.creditsUpdatedAt = now;
+    }
+    return state;
+  });
+}
+
+export function setAccountCredits(id, credits, note) {
+  let updated = null;
+  mutateStore(STORE, init, (state) => {
+    const a = state.accounts.find((x) => x.id === id);
+    if (!a) throw new Error("账号不存在");
+    let val = null;
+    if (credits !== null && credits !== undefined && credits !== "") {
+      const n = Number(credits);
+      if (!Number.isFinite(n) || n < 0) throw new Error("积分必须是非负数字");
+      val = Math.floor(n);
+    }
+    a.credits = val;
+    a.creditsUpdatedAt = Date.now();
+    if (note !== undefined) a.creditsNote = note ? String(note) : null;
+    if (val !== null && val > 0 && a.status === "exhausted") {
+      a.status = "ok";
+      a.lastError = null;
+    }
+    updated = normalizeAccount(a);
+    return state;
+  });
+  return updated;
+}
+
+export function restoreAccount(id) {
+  let restored = null;
+  mutateStore(STORE, init, (state) => {
+    const a = state.accounts.find((x) => x.id === id);
+    if (!a) throw new Error("账号不存在");
+    a.status = "ok";
+    a.lastError = null;
+    a.failures = 0;
+    a.lastCheckedAt = Date.now();
+    restored = normalizeAccount(a);
+    return state;
+  });
+  return restored;
+}
+
+export function updateAccountCookies(id, cookies) {
+  return mutateStore(STORE, init, (state) => {
+    const a = state.accounts.find((x) => x.id === id);
+    if (a) {
+      a.cookies = cookies;
+      a.updatedAt = Date.now();
+    }
+    return state;
+  });
+}
+
+/** 兼容旧版：单账号时直接返回 cookie 数组 */
+export function legacyCookies() {
+  const a = getActiveAccount();
+  return a?.cookies || null;
+}

@@ -1,0 +1,314 @@
+/**
+ * 三套协议共用的请求归一化 + 多账号故障转移流式执行。
+ */
+import { resolveModel } from "../upstream/models.js";
+import { streamCompletion } from "../upstream/completion.js";
+import { UpstreamError, classifyUpstreamError } from "../upstream/client.js";
+import { getCandidateAccounts, markAccountSuccess, markAccountFailure } from "../store/accounts.js";
+import { messagesToPrompt, resolveReasoningEffort } from "../translate/request.js";
+import { log } from "../logger.js";
+
+const FAILOVER_KINDS = new Set(["auth", "risk", "rate", "exhausted", "transport"]);
+
+/** 将推理档位对齐到模型实际支持的合法档位，避免上游报参数错误 */
+export function clampEffort(effort, levels, fallback) {
+  if (!Array.isArray(levels) || !levels.length) return effort;
+  if (levels.includes(effort)) return effort;
+  let best = fallback != null && levels.includes(fallback) ? fallback : levels[0];
+  let bestDiff = Math.abs(effort - best);
+  for (const lv of levels) {
+    const diff = Math.abs(effort - lv);
+    if (diff < bestDiff) {
+      best = lv;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+
+/**
+ * 把各协议的消息格式统一成内部格式。
+ * @returns {{ modelKey, modelItemKey, modelName, effort, prompt, itemId, agentMode, modeId, conversationMode, modelExtraParams }}
+ */
+export async function normalize({ model, messages, reasoning, defaultEffort }) {
+  const { key: modelKey, model: info } = await resolveModel(model);
+  const rawEffort = reasoning ?? info?.defaultLevel ?? defaultEffort ?? 5;
+  const effort = clampEffort(rawEffort, info?.levels, info?.defaultLevel);
+  const prompt = messagesToPrompt(messages);
+  return {
+    modelKey,
+    modelItemKey: info?.modelItemKey ?? modelKey,
+    modelName: info?.name || modelKey,
+    effort,
+    prompt,
+    itemId: info?.itemId,
+    agentMode: info?.agentMode,
+    modeId: info?.modeId,
+    conversationMode: info?.conversationMode,
+    modelExtraParams: info?.modelExtraParams,
+  };
+}
+
+function toUpstreamError(err) {
+  if (err instanceof UpstreamError) return err;
+  const message = err?.message || String(err || "上游调用失败");
+  const classified = classifyUpstreamError({
+    status: err?.status,
+    code: err?.code,
+    message,
+    body: err?.body ?? err?.raw,
+  });
+  return new UpstreamError(message, {
+    status: err?.status,
+    code: err?.code,
+    body: err?.body ?? err?.raw,
+    kind: err?.kind ?? classified.kind,
+    httpStatus: err?.httpStatus ?? classified.httpStatus,
+    retryable: err?.retryable ?? classified.retryable,
+  });
+}
+
+/**
+ * 执行一次上游调用，产出统一事件流，支持多账号流前故障转移（Failover）。
+ * - 在收到首个有效输出（text / reasoning）前，遇到 auth / risk / rate / exhausted / transport
+ *   会标记当前账号状态并静默切换至下一个候选账号。
+ * - 一旦产出首个有效输出（committed = true），后续异常禁止切号，直接返回错误以防半截输出拼接错乱。
+ *
+ * yield: { type: "text", text } | { type: "reasoning", text }
+ *      | { type: "meta", conversationId, sectionId, messageId }
+ *      | { type: "end", reason, conversationId }
+ *      | { type: "error", message, code, kind, httpStatus }
+ */
+export async function* run({
+  modelKey,
+  modelItemKey,
+  effort,
+  prompt,
+  itemId,
+  agentMode,
+  modeId,
+  conversationMode,
+  modelExtraParams,
+  conversationId = "",
+  keepConversation = false,
+  account = null,
+  signal,
+  // 供单测注入的依赖钩子
+  _getCandidates = getCandidateAccounts,
+  _streamCompletion = streamCompletion,
+  _markSuccess = markAccountSuccess,
+  _markFailure = markAccountFailure,
+}) {
+  const candidates = account ? [account] : _getCandidates();
+  if (!candidates.length) {
+    yield {
+      type: "error",
+      message: "没有可用账号，请先在管理台扫码登录或恢复已失效/耗尽账号",
+      code: "NO_ACCOUNT",
+      kind: "auth",
+      httpStatus: 503,
+    };
+    return;
+  }
+
+  let lastErr = null;
+  const upstreamModelKey = modelItemKey ?? modelKey;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const acc = candidates[i];
+    const hasNext = i < candidates.length - 1;
+    let committed = false;
+    let failedBeforeCommit = false;
+
+    try {
+      const stream = _streamCompletion({
+        text: prompt,
+        modelKey: upstreamModelKey,
+        reasoningEffort: effort,
+        itemId,
+        agentMode,
+        modeId,
+        conversationMode,
+        modelExtraParams,
+        conversationId,
+        keepConversation,
+        account: acc,
+        signal,
+      });
+
+      for await (const ev of stream) {
+        if (ev.type === "error") {
+          const uerr = toUpstreamError(ev);
+          if (!committed && FAILOVER_KINDS.has(uerr.kind)) {
+            _markFailure(acc.id, uerr);
+            lastErr = uerr;
+            failedBeforeCommit = true;
+            if (hasNext) {
+              log.warn(`账号「${acc.name || acc.id}」首字前异常（${uerr.kind}），自动切换下一候选账号：${uerr.message}`);
+            }
+            break;
+          }
+          if (!committed) _markFailure(acc.id, uerr);
+          yield {
+            type: "error",
+            message: uerr.message,
+            code: uerr.code ?? null,
+            kind: uerr.kind,
+            httpStatus: uerr.httpStatus,
+          };
+          return;
+        }
+
+        if (ev.type === "text" || ev.type === "reasoning") {
+          if (!committed) {
+            committed = true;
+            _markSuccess(acc.id);
+          }
+          yield ev;
+          continue;
+        }
+
+        if (ev.type === "meta") {
+          yield ev;
+          continue;
+        }
+
+        if (ev.type === "end") {
+          if (!committed) {
+            committed = true;
+            _markSuccess(acc.id);
+          }
+          yield ev;
+          return;
+        }
+      }
+
+      if (failedBeforeCommit) continue;
+      return;
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") throw err;
+      const uerr = toUpstreamError(err);
+      if (!committed && FAILOVER_KINDS.has(uerr.kind)) {
+        _markFailure(acc.id, uerr);
+        lastErr = uerr;
+        if (hasNext) {
+          log.warn(`账号「${acc.name || acc.id}」建连失败（${uerr.kind}），自动切换下一候选账号：${uerr.message}`);
+        }
+        continue;
+      }
+      if (!committed) _markFailure(acc.id, uerr);
+      yield {
+        type: "error",
+        message: uerr.message,
+        code: uerr.code ?? null,
+        kind: uerr.kind,
+        httpStatus: uerr.httpStatus,
+      };
+      return;
+    }
+  }
+
+  yield {
+    type: "error",
+    message: lastErr?.message || "所有可用账号均调用失败",
+    code: lastErr?.code ?? null,
+    kind: lastErr?.kind || "upstream",
+    httpStatus: lastErr?.httpStatus || 502,
+  };
+}
+
+/**
+ * 预读流前事件以尽早拿到 SSE_ACK 的 conversationId（用于会话复用时写入响应头），
+ * 并返回一个无损重放已缓冲事件的异步生成器。
+ */
+export async function peekConversationMeta(events) {
+  const iter = events[Symbol.asyncIterator]();
+  const buffered = [];
+  let conversationId = "";
+  while (true) {
+    const step = await iter.next();
+    if (step.done) break;
+    buffered.push(step.value);
+    if (step.value?.conversationId) {
+      conversationId = String(step.value.conversationId);
+      break;
+    }
+    const t = step.value?.type;
+    if (t === "text" || t === "reasoning" || t === "error" || t === "end") {
+      break;
+    }
+  }
+  async function* replay() {
+    for (const ev of buffered) yield ev;
+    while (true) {
+      const step = await iter.next();
+      if (step.done) break;
+      yield step.value;
+    }
+  }
+  return { conversationId, events: replay() };
+}
+
+/** 把 Anthropic 的 content 数组拍平成 OpenAI 风格 messages */
+export function anthropicToMessages({ system, messages }) {
+  const out = [];
+  if (system) {
+    const sysText = typeof system === "string"
+      ? system
+      : Array.isArray(system)
+        ? system.map((b) => b?.text || "").join("\n")
+        : String(system);
+    if (sysText.trim()) out.push({ role: "system", content: sysText });
+  }
+  for (const m of messages || []) {
+    const text = Array.isArray(m.content)
+      ? m.content
+          .map((b) => {
+            if (typeof b === "string") return b;
+            if (b?.type === "text") return b.text || "";
+            if (b?.type === "image") return "[图片]";
+            if (b?.type === "tool_result") return `[工具结果] ${JSON.stringify(b.content)}`;
+            return "";
+          })
+          .filter(Boolean)
+          .join("\n")
+      : String(m.content ?? "");
+    out.push({ role: m.role === "assistant" ? "assistant" : "user", content: text });
+  }
+  return out;
+}
+
+/** 把 OpenAI Responses 的 input 拍平成 OpenAI 风格 messages */
+export function responsesToMessages({ instructions, input }) {
+  const out = [];
+  if (instructions) out.push({ role: "system", content: String(instructions) });
+
+  if (typeof input === "string") {
+    out.push({ role: "user", content: input });
+    return out;
+  }
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (typeof item === "string") {
+        out.push({ role: "user", content: item });
+        continue;
+      }
+      if (!item || typeof item !== "object") continue;
+      // 输入消息
+      if (item.type === "message" || item.role) {
+        const text = Array.isArray(item.content)
+          ? item.content
+              .map((c) => (typeof c === "string" ? c : c?.text || (c?.type === "input_image" ? "[图片]" : "")))
+              .filter(Boolean)
+              .join("\n")
+          : String(item.content ?? "");
+        out.push({ role: item.role === "assistant" ? "assistant" : "user", content: text });
+      } else if (item.type === "input_text" || item.type === "text") {
+        out.push({ role: "user", content: item.text || "" });
+      }
+    }
+  }
+  return out;
+}
+
+export { resolveReasoningEffort };

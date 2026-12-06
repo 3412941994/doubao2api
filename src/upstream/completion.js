@@ -1,0 +1,614 @@
+/**
+ * 对话接口：POST /chat/completion
+ *
+ * 返回 text/event-stream，事件类型：
+ *   SSE_HEARTBEAT       心跳，忽略
+ *   SSE_ACK             确认，携带新会话的 conversation_id / section_id
+ *   FULL_MSG_NOTIFY     用户消息回显
+ *   STREAM_MSG_NOTIFY   整段消息（首帧，可能含 block_type=10040 思考标题）
+ *   STREAM_CHUNK        增量块，patch_op 数组
+ *   CHUNK_DELTA         正文后续增量块（开启 support_chunk_delta 后，从第 3 帧起正文通过此事件下发）
+ *   STREAM_ERROR        业务流式错误
+ *   gateway-error       网关层流式错误
+ *   SSE_REPLY_END       结束（end_type=1 表示正文已完毕，提前收尾省去 2~3 秒尾延迟）
+ */
+import { randomUUID } from "node:crypto";
+import { config } from "../config.js";
+import { log } from "../logger.js";
+import { upstreamFetch, upstreamJson, requireAccount, UpstreamError, classifyUpstreamError } from "./client.js";
+import { inferItemId } from "./models.js";
+
+const LOCAL_PERMISSIONS = [
+  { permission_name: "ACCESS_COARSE_LOCATION", status: 2 },
+  { permission_name: "ACCESS_FINE_LOCATION", status: 2 },
+  { permission_name: "ACCESS_BACKGROUND_LOCATION", status: 2 },
+];
+
+// ---------- 按账号粒度的并发信号量（Per-Account Semaphore） ----------
+
+const accountSemaphores = new Map();
+
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error("请求已取消");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * 获取指定账号的并发执行槽位。
+ * 支持 AbortSignal：若调用方在排队等待期间取消，立即从队列移除并抛出 AbortError。
+ */
+export function acquireAccountSlot(accountId, { signal, limit = config.maxConcurrencyPerAccount } = {}) {
+  const key = String(accountId || "__default__");
+  const max = Math.max(1, Number(limit) || 1);
+
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+
+  let sem = accountSemaphores.get(key);
+  if (!sem) {
+    sem = { active: 0, queue: [] };
+    accountSemaphores.set(key, sem);
+  }
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const cur = accountSemaphores.get(key);
+    if (!cur) return;
+    cur.active = Math.max(0, cur.active - 1);
+    while (cur.queue.length > 0 && cur.active < max) {
+      const next = cur.queue.shift();
+      if (next.cancelled) continue;
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      cur.active++;
+      next.resolve(next.release);
+      return;
+    }
+    if (cur.active === 0 && cur.queue.length === 0) {
+      accountSemaphores.delete(key);
+    }
+  };
+
+  if (sem.active < max) {
+    sem.active++;
+    return Promise.resolve(release);
+  }
+
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, release, signal, onAbort: null, cancelled: false };
+    if (signal) {
+      waiter.onAbort = () => {
+        waiter.cancelled = true;
+        const idx = sem.queue.indexOf(waiter);
+        if (idx >= 0) sem.queue.splice(idx, 1);
+        if (sem.active === 0 && sem.queue.length === 0) {
+          accountSemaphores.delete(key);
+        }
+        reject(createAbortError(signal));
+      };
+      signal.addEventListener("abort", waiter.onAbort, { once: true });
+    }
+    sem.queue.push(waiter);
+  });
+}
+
+export function computeBackoffMs(attempt) {
+  return Math.min(2 ** attempt, 8) * 1000 + Math.random() * 500;
+}
+
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(createAbortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+// ---------- 请求体构造 ----------
+
+/**
+ * 构造 /chat/completion 请求体（已精简，去掉本机工作区相关参数）。
+ * - agentMode = 1（默认工作模式）：按模型动态设置 need_deep_think（9 / 5 / 10001），conversation_mode="office"，mode_id="3"
+ * - agentMode = 2（普通对话模式）：doubao-fast ("0") / doubao-expert ("3")，need_deep_think=0，conversation_mode="1"，mode_id="1"
+ * - conversationId 非空时复用已有上游会话（need_create_conversation=false）
+ */
+export function buildCompletionBody({
+  text,
+  modelKey,
+  reasoningEffort,
+  itemId,
+  agentMode = 1,
+  modeId,
+  conversationMode,
+  modelExtraParams,
+  conversationId = "",
+}) {
+  const localMessageId = randomUUID();
+  const resolvedAgentMode = Number.isFinite(Number(agentMode)) ? Number(agentMode) : 1;
+  const isNormalChat = resolvedAgentMode === 2;
+  const resolvedItemId = Number.isFinite(Number(itemId))
+    ? Number(itemId)
+    : isNormalChat
+      ? 0
+      : inferItemId(modelKey);
+  const resolvedModeId = String(modeId ?? (isNormalChat ? "1" : "3"));
+  const resolvedConvMode = conversationMode ?? (isNormalChat ? "1" : "office");
+  const extraParams =
+    modelExtraParams && typeof modelExtraParams === "object"
+      ? modelExtraParams
+      : isNormalChat
+        ? {}
+        : { total_window_size: "256000" };
+  const reuseCid = String(conversationId || "").trim();
+
+  return {
+    client_meta: {
+      local_conversation_id: `local_${Date.now()}${Math.floor(Math.random() * 1000)}`,
+      conversation_id: reuseCid,
+      bot_id: config.botId,
+      last_section_id: "",
+      last_message_index: null,
+      local_permissions: LOCAL_PERMISSIONS,
+    },
+    messages: [
+      {
+        local_message_id: localMessageId,
+        content_block: [
+          {
+            block_type: 10000,
+            content: {
+              text_block: { text, icon_url: "", icon_url_dark: "", summary: "" },
+              pc_event_block: "",
+            },
+            block_id: randomUUID(),
+            parent_id: "",
+            meta_info: [],
+            extra_info: {},
+            append_fields: [],
+          },
+        ],
+        message_status: 0,
+      },
+    ],
+    option: {
+      send_message_scene: "",
+      create_time_ms: Date.now(),
+      collect_id: "",
+      is_audio: false,
+      answer_with_suggest: false,
+      agent_mode: resolvedAgentMode,
+      tts_switch: false,
+      need_deep_think: resolvedItemId,
+      click_clear_context: false,
+      from_suggest: false,
+      is_regen: false,
+      is_replace: false,
+      is_from_click_option: false,
+      is_from_click_softlink: false,
+      disable_sse_cache: false,
+      select_text_action: "",
+      is_select_text: false,
+      resend_for_regen: false,
+      scene_type: 0,
+      unique_key: randomUUID(),
+      start_seq: 0,
+      need_create_conversation: !reuseCid,
+      regen_query_id: [],
+      edit_query_id: [],
+      regen_instruction: "",
+      no_replace_for_regen: false,
+      message_from: 0,
+      shared_app_name: "",
+      shared_app_id: "",
+      sse_recv_event_options: { support_chunk_delta: true },
+      support_lazy_fetch_stream: true,
+      is_ai_playground: false,
+      is_old_user: true,
+      recovery_option: {
+        is_recovery: false,
+        req_create_time_sec: Math.floor(Date.now() / 1000),
+        append_sse_event_scene: 0,
+      },
+      message_storage_type: 0,
+      related_deleted_message_ids: {},
+      connector_info_list: [],
+      model_config: {
+        model_item_key: modelKey,
+        model_extra_params: extraParams,
+        reasoning_effort: reasoningEffort,
+      },
+      aggregate_params: {
+        mention_skill_list: "[]",
+        mention_plugin_list: "[]",
+        mention_ext: "[{}]",
+        conversation_mode: resolvedConvMode,
+        mode_id: resolvedModeId,
+        model_item_key: modelKey,
+        agent_mode: String(resolvedAgentMode),
+        reasoning_effort: String(reasoningEffort),
+        provider_id: "",
+      },
+    },
+  };
+}
+
+// ---------- SSE 解析 ----------
+
+function parseRawSSEBlock(raw) {
+  let event = "message";
+  const dataLines = [];
+  for (const line of raw.split("\n")) {
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+  }
+  if (!dataLines.length) return null;
+  const dataStr = dataLines.join("\n");
+  let data;
+  try {
+    data = JSON.parse(dataStr);
+  } catch {
+    data = dataStr;
+  }
+  return { event, data };
+}
+
+/** 解析 SSE 文本流为 { event, data } 序列；提前终止时主动 cancel 底层流释放连接 */
+export async function* parseSSE(stream) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finished = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+      let sep;
+      while ((sep = buffer.indexOf("\n\n")) >= 0) {
+        const raw = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const parsed = parseRawSSEBlock(raw);
+        if (parsed) yield parsed;
+      }
+    }
+    buffer += decoder.decode().replace(/\r\n/g, "\n");
+    if (buffer.trim()) {
+      const parsed = parseRawSSEBlock(buffer);
+      if (parsed) yield parsed;
+    }
+  } finally {
+    if (!finished) {
+      await reader.cancel?.().catch(() => {});
+    }
+    reader.releaseLock?.();
+  }
+}
+
+function isMainTextBlock(b) {
+  return (
+    b?.block_type === 10000 &&
+    !b?.parent_id &&
+    b?.control_info?.is_visible !== false
+  );
+}
+
+/**
+ * 提取豆包思考块（block_type === 10040）的标题摘要。
+ * 注意：豆包上游仅下发标题级思考文案（GLM 等部分模型可能不下发），并非完整思维链。
+ */
+function extractThinkingTitle(b) {
+  if (b?.block_type !== 10040) return "";
+  const tb = b?.content?.thinking_block;
+  if (!tb || typeof tb !== "object") return "";
+  return String(tb.streaming_title || tb.finish_title || "").trim();
+}
+
+/** 把解析好的上游 SSE 事件序列转换为统一内部事件流（便于单测） */
+export async function* consumeSSEEvents(sseEvents) {
+  let conversationId = null;
+  let sectionId = null;
+  let messageId = null;
+  let finishReason = null;
+  let activeMainTextBlockId = null;
+  let lastReasoning = "";
+
+  for await (const { event, data } of sseEvents) {
+    switch (event) {
+      case "SSE_HEARTBEAT":
+        break;
+
+      case "SSE_ACK": {
+        conversationId = data?.ack_client_meta?.conversation_id || conversationId;
+        sectionId = data?.ack_client_meta?.section_id || sectionId;
+        if (conversationId) yield { type: "meta", conversationId, sectionId };
+        break;
+      }
+
+      case "FULL_MSG_NOTIFY":
+        break;
+
+      case "STREAM_MSG_NOTIFY": {
+        messageId = data?.meta?.message_id || data?.message_id || messageId;
+        const blocks = data?.content?.content_block || data?.content_block || [];
+        for (const b of blocks) {
+          const title = extractThinkingTitle(b);
+          if (title && title !== lastReasoning) {
+            lastReasoning = title;
+            yield { type: "reasoning", text: title };
+          }
+          if (!isMainTextBlock(b)) continue;
+          if (!b.is_finish && b.block_id) activeMainTextBlockId = b.block_id;
+          const t = b?.content?.text_block?.text;
+          if (t) yield { type: "text", text: t };
+          if (b.is_finish && b.block_id === activeMainTextBlockId) {
+            activeMainTextBlockId = null;
+            finishReason = finishReason || "stop";
+          }
+        }
+        break;
+      }
+
+      case "STREAM_CHUNK": {
+        for (const op of data?.patch_op || []) {
+          if (op.patch_object !== 1) continue;
+          const blocks = op?.patch_value?.content_block;
+          if (!Array.isArray(blocks)) continue;
+          for (const b of blocks) {
+            const title = extractThinkingTitle(b);
+            if (title && title !== lastReasoning) {
+              lastReasoning = title;
+              yield { type: "reasoning", text: title };
+            }
+            if (isMainTextBlock(b)) {
+              if (!b.is_finish) activeMainTextBlockId = b.block_id || "__main__";
+              const t = b?.content?.text_block?.text;
+              if (t) yield { type: "text", text: t };
+              if (b.is_finish) {
+                if (!b.block_id || b.block_id === activeMainTextBlockId) activeMainTextBlockId = null;
+                finishReason = finishReason || "stop";
+              }
+            }
+          }
+        }
+        break;
+      }
+
+      case "CHUNK_DELTA": {
+        // 开启 support_chunk_delta 后，正文的后续增量通过 CHUNK_DELTA 下发
+        const t = typeof data === "string" ? data : (data?.text ?? data?.delta ?? "");
+        if (t && activeMainTextBlockId) {
+          yield { type: "text", text: t };
+        }
+        break;
+      }
+
+      case "STREAM_ERROR":
+      case "gateway-error": {
+        const code = data?.error_code ?? data?.code ?? data?.status_code ?? null;
+        const message =
+          data?.error_msg ||
+          data?.message ||
+          data?.msg ||
+          (typeof data === "string" && data) ||
+          "上游流式错误";
+        const classified = classifyUpstreamError({ code, message, body: data });
+        yield { type: "error", code, message, ...classified, raw: data };
+        return;
+      }
+
+      case "SSE_REPLY_END":
+        if (data?.end_type === 1) {
+          // 正文已完整下发，后续仅剩推荐追问等尾部事件，提前收尾省去 2~3 秒尾延迟
+          messageId = data?.msg_finish_attr?.msgid || messageId;
+          yield { type: "meta", conversationId, sectionId, messageId };
+          yield { type: "end", reason: finishReason || "stop", conversationId, sectionId, messageId };
+          return;
+        }
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  yield { type: "end", reason: finishReason || "stop", conversationId, sectionId, messageId };
+}
+
+// ---------- 会话清理 ----------
+
+/** 删除单条豆包临时会话，避免在豆包工作客户端留下历史记录（显式使用创建该会话的账号） */
+export async function deleteConversation(conversationId, account) {
+  const cid = String(conversationId || "").trim();
+  if (!cid || cid === "0") return false;
+  await upstreamJson("/samantha/im/conversation/batch_delete", {
+    account,
+    body: { conversation_ids: [cid], delete_all: false },
+    timeoutMs: 15000,
+  });
+  return true;
+}
+
+export function scheduleDeleteConversation(conversationId, account) {
+  const cid = String(conversationId || "").trim();
+  if (!cid || cid === "0") return;
+  deleteConversation(cid, account)
+    .then(() => log.debug(`已自动清理临时会话: ${cid}`))
+    .catch((err) => {
+      log.debug(`清理临时会话失败，准备重试 (${cid}):`, err.message);
+      setTimeout(() => {
+        deleteConversation(cid, account)
+          .then(() => log.debug(`重试清理临时会话成功: ${cid}`))
+          .catch((e2) => log.warn(`自动清理临时会话失败 (${cid}):`, e2.message));
+      }, 800);
+    });
+}
+
+// ---------- 流式对话执行 ----------
+
+/**
+ * 发起一次对话，返回异步事件流。
+ * - 自动按 account.id 执行并发控制（Per-Account Semaphore）
+ * - 在产生任何有效输出前遭遇可重试错误（rate / transport）时执行指数退避重试
+ * - 若未处于会话复用模式且开启 autoDeleteConversation，结束后自动以同一账号清理临时会话
+ *
+ * yield: { type: "text", text } | { type: "reasoning", text }
+ *      | { type: "meta", conversationId, sectionId, messageId }
+ *      | { type: "error", code, message, kind, httpStatus, retryable }
+ *      | { type: "end", reason, conversationId, sectionId, messageId }
+ */
+export async function* streamCompletion({
+  text,
+  modelKey,
+  reasoningEffort,
+  itemId,
+  agentMode,
+  modeId,
+  conversationMode,
+  modelExtraParams,
+  conversationId = "",
+  keepConversation = false,
+  account,
+  signal,
+  maxRetries = config.maxRetries,
+  maxConcurrency = config.maxConcurrencyPerAccount,
+  _fetch = upstreamFetch,
+  _sleep = sleep,
+}) {
+  const acc = account || requireAccount();
+  const isReusing = Boolean(String(conversationId || "").trim()) || Boolean(keepConversation);
+  const release = await acquireAccountSlot(acc.id || "__default__", { signal, limit: maxConcurrency });
+
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const body = buildCompletionBody({
+        text,
+        modelKey,
+        reasoningEffort,
+        itemId,
+        agentMode,
+        modeId,
+        conversationMode,
+        modelExtraParams,
+        conversationId,
+      });
+
+      let emittedContent = false;
+      let createdConversationId = null;
+      let shouldRetry = false;
+      let retryErr = null;
+      let res = null;
+
+      try {
+        res = await _fetch("/chat/completion", {
+          method: "POST",
+          account: acc,
+          body,
+          signal,
+          headers: {
+            "x-flow-trace": `04-${randomUUID().replace(/-/g, "")}-000c4978ecbfb7f5-01`,
+            "last-event-id": "undefined",
+          },
+        });
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          let errBody = errText.slice(0, 500);
+          let errCode;
+          try {
+            const parsed = JSON.parse(errText);
+            errBody = parsed;
+            errCode = parsed?.code ?? parsed?.status_code ?? parsed?.error_code;
+          } catch {}
+          throw new UpstreamError(`对话接口 HTTP ${res.status}`, { status: res.status, code: errCode, body: errBody });
+        }
+
+        const ctype = res.headers.get("content-type") || "";
+        if (!ctype.includes("event-stream")) {
+          const errText = await res.text().catch(() => "");
+          let errBody = errText.slice(0, 500);
+          let errCode;
+          let errMsg = `对话接口返回非 SSE（${ctype}）`;
+          try {
+            const parsed = JSON.parse(errText);
+            errBody = parsed;
+            errCode = parsed?.code ?? parsed?.status_code ?? parsed?.error_code;
+            const detail = parsed?.msg || parsed?.message || parsed?.status_desc || parsed?.error_msg;
+            if (detail) errMsg = `${errMsg}: ${detail}`;
+          } catch {}
+          throw new UpstreamError(errMsg, { status: res.status, code: errCode, body: errBody });
+        }
+
+        for await (const ev of consumeSSEEvents(parseSSE(res.body))) {
+          if (ev.conversationId) createdConversationId = ev.conversationId;
+
+          if (ev.type === "error") {
+            if (!emittedContent && ev.retryable && attempt < maxRetries) {
+              shouldRetry = true;
+              retryErr = new UpstreamError(ev.message, {
+                code: ev.code,
+                kind: ev.kind,
+                httpStatus: ev.httpStatus,
+                retryable: ev.retryable,
+                body: ev.raw,
+              });
+              break;
+            }
+            yield ev;
+            return;
+          }
+
+          if (ev.type === "text" || ev.type === "reasoning") {
+            emittedContent = true;
+          }
+          yield ev;
+          if (ev.type === "end") return;
+        }
+      } catch (err) {
+        if (signal?.aborted || err?.name === "AbortError") throw err;
+        if (!emittedContent && err instanceof UpstreamError && err.retryable && attempt < maxRetries) {
+          shouldRetry = true;
+          retryErr = err;
+        } else {
+          throw err;
+        }
+      } finally {
+        // 提前收尾或异常退出时，立即释放底层 SSE 连接
+        res?.body?.cancel?.().catch(() => {});
+        // 仅当本次新建了会话、未处于会话复用模式、且开启了自动清理时，由同一账号清理
+        if (config.autoDeleteConversation && !isReusing && createdConversationId) {
+          scheduleDeleteConversation(createdConversationId, acc);
+        }
+      }
+
+      if (shouldRetry) {
+        const waitMs = computeBackoffMs(attempt);
+        log.warn(
+          `账号「${acc.name || acc.id}」遇到可重试错误（${retryErr?.kind}），第 ${attempt + 1}/${maxRetries} 次退避 ${Math.round(waitMs)}ms：${retryErr?.message}`,
+        );
+        await _sleep(waitMs, signal);
+        continue;
+      }
+
+      return;
+    }
+  } finally {
+    release();
+  }
+}

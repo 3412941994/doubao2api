@@ -1,0 +1,10 @@
+data/
+dist/
+.tmp/
+.git/
+node_modules/
+scripts/
+test/
+docs/screenshots/
+*.log
+.DS_Store

@@ -1,0 +1,1476 @@
+/**
+ * doubao2api · 前端应用
+ * 单页应用：hash 路由 + 事件委托 + 极简浅色界面
+ */
+import { icon, toast, modal, closeModal, isModalOpen, fmtTime, fmtNum, escapeHtml, copyText, animateNumber } from "./ui.js";
+import { API } from "./api.js";
+
+const root = document.getElementById("root");
+const APP_VERSION = "0.4.0";
+
+const BRAND_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14"/><path d="M5 12h9"/><path d="M5 17h11"/><circle cx="18.5" cy="12" r="2" fill="#3b82f6" stroke="none"/></svg>`;
+
+const state = {
+  authed: false,
+  data: null,          // overview
+  me: null,            // 当前登录用户
+  route: "overview",
+  overviewTimer: null,
+  loginUser: "",
+  loginError: "",
+  loginBusy: false,
+};
+
+const ALL_ROUTES = [
+  { id: "overview", label: "概览", icon: "home" },
+  { id: "accounts", label: "账号", icon: "users" },
+  { id: "keys", label: "API Key", icon: "key" },
+  { id: "users", label: "用户", icon: "shield", adminOnly: true },
+  { id: "settings", label: "设置", icon: "settings" },
+];
+
+const DESCS = {
+  overview: "调用趋势、豆包连接与接口地址",
+  accounts: "扫码绑定、多账号调度与积分管理",
+  keys: "创建、启停与配额控制",
+  users: "系统用户与角色管理（仅管理员）",
+  settings: "密码安全与运行环境",
+};
+
+const STRATEGY_INFO = {
+  credits: { label: "积分优先", desc: "优先使用积分余额高的账号，同分按最近最少使用轮转，故障自动切号" },
+  round_robin: { label: "轮询调度", desc: "在所有正常账号间按最近最少使用顺序均衡分发请求，故障自动切号" },
+  manual: { label: "手动指定", desc: "仅通过下方标为「使用中」的单个账号转发请求" },
+};
+
+function routes() {
+  return ALL_ROUTES.filter((r) => !r.adminOnly || state.me?.role === "admin");
+}
+
+/* ============================================================
+   启动
+   ============================================================ */
+
+async function boot() {
+  const ok = await tryAuth();
+  if (ok) {
+    state.route = routeFromHash();
+    renderShell();
+    startOverviewPolling();
+  } else {
+    renderAuth();
+  }
+}
+
+async function tryAuth() {
+  try {
+    state.data = await API.overview();
+    state.me = state.data.me || null;
+    state.authed = true;
+    return true;
+  } catch {
+    state.authed = false;
+    return false;
+  }
+}
+
+function routeFromHash() {
+  const id = location.hash.replace(/^#\/?/, "");
+  const list = routes();
+  return list.some((r) => r.id === id) ? id : "overview";
+}
+
+/* ============================================================
+   登录页
+   ============================================================ */
+
+function renderAuth() {
+  root.innerHTML = `
+  <div class="auth-screen">
+    <div class="auth-card">
+      <div class="auth-head">
+        <div class="brand-mark">${BRAND_SVG}</div>
+        <h1>doubao2api</h1>
+        <p>本地模型网关控制台</p>
+      </div>
+
+      ${state.loginError ? `<div class="auth-error">${icon("alert")}<span>${escapeHtml(state.loginError)}</span></div>` : ""}
+
+      <form id="loginForm" autocomplete="on">
+        <div class="field">
+          <label for="username">用户名</label>
+          <input class="input" id="username" name="username" autocomplete="username" placeholder="admin" value="${escapeHtml(state.loginUser)}" ${state.loginBusy ? "disabled" : ""} />
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <div class="input-wrap">
+            <input class="input" id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" ${state.loginBusy ? "disabled" : ""} />
+            <button class="input-eye" type="button" data-eye="password" tabindex="-1" title="显示或隐藏密码">${icon("eye")}</button>
+          </div>
+        </div>
+        <button class="btn btn-primary auth-submit" type="submit" ${state.loginBusy ? "disabled" : ""}>
+          ${state.loginBusy ? "正在登录…" : "登录"}
+        </button>
+      </form>
+
+      <div class="auth-meta">
+        <div class="auth-pills">
+          <span class="auth-pill">OpenAI Chat</span>
+          <span class="auth-pill">Responses</span>
+          <span class="auth-pill">Anthropic</span>
+        </div>
+        <div class="auth-foot">首次部署时管理员密码会打印在服务终端</div>
+      </div>
+    </div>
+  </div>`;
+
+  bindEyeButtons(root);
+
+  const form = document.getElementById("loginForm");
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (state.loginBusy) return;
+    const username = document.getElementById("username").value.trim();
+    const password = document.getElementById("password").value;
+    state.loginUser = username;
+
+    if (!username || !password) {
+      state.loginError = "请输入用户名和密码";
+      renderAuth();
+      return;
+    }
+    state.loginBusy = true;
+    state.loginError = "";
+    renderAuth();
+    try {
+      await API.login(username, password);
+      const ok = await tryAuth();
+      if (!ok) throw new Error("登录成功但读取数据失败");
+      state.loginBusy = false;
+      state.loginUser = "";
+      state.route = routeFromHash();
+      if (!location.hash) history.replaceState(null, "", "#/" + state.route);
+      renderShell();
+      startOverviewPolling();
+      toast(`欢迎回来，${state.me?.username || ""}`);
+    } catch (err) {
+      state.loginBusy = false;
+      state.loginError = err.message;
+      renderAuth();
+    }
+  });
+
+  setTimeout(() => {
+    const u = document.getElementById("username");
+    const p = document.getElementById("password");
+    if (state.loginUser && p) p.focus();
+    else u?.focus();
+  }, 60);
+}
+
+/* ============================================================
+   主框架
+   ============================================================ */
+
+function renderShell() {
+  const list = routes();
+
+  root.innerHTML = `
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="side-brand">
+        <div class="brand-mark">${BRAND_SVG}</div>
+        <div class="side-brand-info">
+          <b>doubao2api <span class="ver-pill">v${APP_VERSION}</span></b>
+          <span class="side-brand-sub">Model Gateway</span>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        ${list
+          .map(
+            (r) => `<div class="nav-item ${state.route === r.id ? "active" : ""}" data-nav="${r.id}">
+            ${icon(r.icon)}<span>${r.label}</span>
+          </div>`,
+          )
+          .join("")}
+      </nav>
+
+      <div class="side-foot">
+        <div class="side-status" id="sideDoubao" data-nav="accounts" title="点击管理豆包账号"></div>
+        <div class="side-user">
+          <div class="user-avatar-sm">${avatarInitial(state.me?.username)}</div>
+          <div class="side-user-info">
+            <div class="side-user-name">${escapeHtml(state.me?.username || "")}</div>
+            <div class="side-user-role">${state.me?.role === "admin" ? "管理员" : "普通用户"}</div>
+          </div>
+          <button class="icon-btn" type="button" data-act="logout" title="退出登录" aria-label="退出登录">${icon("logout")}</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-title-wrap">
+          <h2 id="pageTitle"></h2>
+          <div class="desc" id="pageDesc"></div>
+        </div>
+        <div class="spacer"></div>
+        <div class="row" id="topActions"></div>
+        <button class="icon-btn mobile-logout" type="button" id="mobileLogout" data-act="logout" title="退出登录" aria-label="退出登录">${icon("logout")}</button>
+      </header>
+      <main class="content" id="content"></main>
+    </div>
+  </div>`;
+
+  bindShellEvents();
+  syncSidebarStatus();
+  syncHeader();
+  renderPage({ animate: true });
+}
+
+function syncSidebarStatus() {
+  const el = document.getElementById("sideDoubao");
+  if (!el) return;
+  const acc = state.data?.accounts?.find((a) => a.id === state.data.activeId);
+  const ok = Boolean(state.data?.auth?.ok);
+  el.innerHTML = `
+    <span class="dot ${ok ? "dot-ok" : "dot-err"}"></span>
+    <div class="side-status-text">
+      <div class="side-status-label">豆包 · ${ok ? "在线" : "未就绪"}</div>
+      <div class="side-status-name">${escapeHtml(acc?.name || "未绑定账号")}</div>
+    </div>
+    ${icon("chevron")}`;
+}
+
+function syncHeader() {
+  const meta = ALL_ROUTES.find((r) => r.id === state.route);
+  const t = document.getElementById("pageTitle");
+  const d = document.getElementById("pageDesc");
+  if (t) t.textContent = meta?.label || "";
+  if (d) d.textContent = DESCS[state.route] || "";
+  document.querySelectorAll(".nav-item").forEach((n) => {
+    n.classList.toggle("active", n.dataset.nav === state.route);
+  });
+}
+
+function bindShellEvents() {
+  document.querySelector(".sidebar").addEventListener("click", (e) => {
+    const act = e.target.closest("[data-act]");
+    if (act?.dataset.act === "logout") return doLogout();
+    const nav = e.target.closest("[data-nav]");
+    if (nav) location.hash = "#/" + nav.dataset.nav;
+  });
+
+  document.getElementById("mobileLogout")?.addEventListener("click", doLogout);
+  document.getElementById("content").addEventListener("click", onContentClick);
+  document.getElementById("topActions").addEventListener("click", onContentClick);
+}
+
+window.addEventListener("hashchange", () => {
+  if (!state.authed) return;
+  state.route = routeFromHash();
+  window.scrollTo(0, 0);
+  syncHeader();
+  renderPage({ animate: true });
+});
+
+async function doLogout() {
+  await API.logout().catch(() => {});
+  stopOverviewPolling();
+  closeModal();
+  state.authed = false;
+  state.data = null;
+  state.me = null;
+  state.route = "overview";
+  location.hash = "";
+  renderAuth();
+  toast("已退出登录");
+}
+
+/* ============================================================
+   页面渲染
+   ============================================================ */
+
+function renderPage({ animate = false } = {}) {
+  const content = document.getElementById("content");
+  const topActions = document.getElementById("topActions");
+  if (!content) return;
+
+  const actionsMap = {
+    overview: `
+      <button class="btn btn-ghost btn-sm" type="button" data-act="refresh">${icon("refresh")}<span>刷新</span></button>
+      <button class="btn btn-sm" type="button" data-act="show-curl">${icon("terminal")}<span>调用示例</span></button>`,
+    accounts: `
+      <button class="btn btn-ghost btn-sm" type="button" data-act="refresh">${icon("refresh")}<span>重新检测</span></button>
+      <button class="btn btn-primary btn-sm" type="button" data-act="add-account">${icon("scan")}<span>扫码绑定</span></button>`,
+    keys: `
+      <button class="btn btn-ghost btn-sm" type="button" data-act="show-curl">${icon("terminal")}<span>调用示例</span></button>
+      <button class="btn btn-primary btn-sm" type="button" data-act="new-key">${icon("plus")}<span>生成新 Key</span></button>`,
+    users:
+      state.me?.role === "admin"
+        ? `<button class="btn btn-primary btn-sm" type="button" data-act="new-user">${icon("plus")}<span>添加用户</span></button>`
+        : "",
+    settings: "",
+  };
+
+  if (topActions) topActions.innerHTML = actionsMap[state.route] || "";
+
+  const html =
+    {
+      overview: pageOverview,
+      accounts: pageAccounts,
+      keys: pageKeys,
+      users: pageUsers,
+      settings: pageSettings,
+    }[state.route]?.() || "";
+
+  content.innerHTML = animate ? `<div class="page-enter">${html}</div>` : `<div>${html}</div>`;
+  bindEyeButtons(content);
+
+  // 设置页表单回车支持
+  const pwdForm = content.querySelector("#pwdForm");
+  if (pwdForm) {
+    pwdForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      doSavePassword();
+    });
+  }
+
+  content.querySelectorAll("[data-count]").forEach((el) => {
+    const val = Number(el.dataset.count);
+    if (animate) animateNumber(el, val);
+    else {
+      el.dataset.val = String(val);
+      el.textContent = fmtNum(val);
+    }
+  });
+}
+
+/* ---------- 概览 ---------- */
+
+function pageOverview() {
+  const d = state.data || {};
+  const keys = d.keys || [];
+  const accounts = d.accounts || [];
+  const acc = accounts.find((a) => a.id === d.activeId);
+  const auth = d.auth || {};
+
+  const today = todayKey();
+  const todayCalls = keys.reduce((s, k) => s + (k.dayUsage?.[today] || 0), 0);
+  const totalCalls = keys.reduce((s, k) => s + (k.usageCount || 0), 0);
+  const activeKeysToday = keys.filter((k) => (k.dayUsage?.[today] || 0) > 0).length;
+  const enabledKeys = keys.filter((k) => k.enabled).length;
+  const series = usageSeries(keys, 7);
+  const weekCalls = series.reduce((s, x) => s + x.value, 0);
+  const max = Math.max(1, ...series.map((s) => s.value));
+  const base = location.origin;
+  const strategy = d.strategy || "credits";
+  const summary = d.creditsSummary || { total: 0, knownCount: 0, okCount: accounts.length, totalCount: accounts.length };
+  const strategyLabel = STRATEGY_INFO[strategy]?.label || strategy;
+
+  return `
+  <div class="stat-grid">
+    ${statCard("activity", "今日调用", todayCalls, activeKeysToday ? `${activeKeysToday} 个 Key 有请求` : "今日暂无请求")}
+    ${statCard("zap", "累计调用", totalCalls, `近 7 天 ${fmtNum(weekCalls)} 次`)}
+    ${statCard("key", "API Key", keys.length, `${enabledKeys} 个启用中`)}
+    ${statCard("users", "豆包账号", accounts.length, accounts.length ? `${summary.okCount} 可用 · ${strategyLabel}` : "尚未绑定")}
+  </div>
+
+  <div class="overview-grid">
+    <div class="section">
+      <div class="section-head">
+        <h3>最近 7 天调用</h3>
+        <div class="spacer"></div>
+        <span class="badge tnum">今日 ${todayCalls} 次</span>
+      </div>
+      <div class="chart-wrap">
+        <div class="chart-gridlines"><span></span><span></span><span></span></div>
+        <div class="chart">
+          ${series
+            .map((s) => {
+              const h = s.value ? Math.max(8, (s.value / max) * 100) : 0;
+              return `
+              <div class="bar-wrap ${s.today ? "is-today" : ""}" title="${s.label}：${s.value} 次">
+                <div class="bar-value">${s.value || ""}</div>
+                <div class="bar-track">
+                  <div class="bar ${s.today ? "today" : ""} ${s.value === 0 ? "is-zero" : ""}" style="height:${s.value ? h + "%" : "3px"}"></div>
+                </div>
+                <div class="bar-label">${s.today ? "今天" : s.label}</div>
+              </div>`;
+            })
+            .join("")}
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section">
+        <div class="section-head">
+          <h3>豆包连接</h3>
+          <div class="spacer"></div>
+          <span class="badge ${auth.ok ? "badge-ok" : "badge-err"}">
+            <span class="dot ${auth.ok ? "dot-ok" : "dot-err"}"></span>${auth.ok ? "登录态有效" : "登录态异常"}
+          </span>
+        </div>
+        ${
+          acc
+            ? `<div class="acc-inline">
+                <div class="avatar">${avatarInitial(acc.name || acc.userInfo?.name)}</div>
+                <div style="flex:1;min-width:0">
+                  <div class="acc-name">${escapeHtml(acc.name || "未命名")}</div>
+                  <div class="acc-meta mono">uid ${escapeHtml(acc.userInfo?.uid || "—")} · ${fmtTime(acc.updatedAt)}</div>
+                </div>
+                <button class="btn btn-sm" type="button" data-act="goto-accounts">管理</button>
+              </div>`
+            : `<div class="empty" style="padding:20px 10px">
+                <div class="empty-title">未绑定豆包账号</div>
+                <div>绑定后即可通过 API 调用上游模型</div>
+                <button class="btn btn-primary btn-sm" type="button" data-act="goto-accounts" style="margin-top:12px">去扫码绑定</button>
+              </div>`
+        }
+      </div>
+
+      <div class="section">
+        <div class="section-head">
+          <h3>接口地址</h3>
+          <div class="spacer"></div>
+          <span class="badge">Bearer / x-api-key</span>
+        </div>
+        <div class="endpoint-list">
+          ${endpointRow("OpenAI", `${base}/v1`)}
+          ${endpointRow("Anthropic", base)}
+          ${endpointRow("模型列表", `${base}/v1/models`)}
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function statCard(ic, label, value, sub) {
+  return `
+  <div class="stat">
+    <div class="stat-top">
+      <div class="label">${label}</div>
+      <div class="stat-icon">${icon(ic)}</div>
+    </div>
+    <div class="value" data-count="${value}">0</div>
+    <div class="sub">${escapeHtml(sub)}</div>
+  </div>`;
+}
+
+function endpointRow(k, v) {
+  return `
+  <div class="endpoint">
+    <div class="k">${k}</div>
+    <div class="v mono">${escapeHtml(v)}</div>
+    <button class="icon-btn" type="button" data-copy="${escapeHtml(v)}" title="复制">${icon("copy")}</button>
+  </div>`;
+}
+
+/* ---------- 账号 ---------- */
+
+function pageAccounts() {
+  const accounts = state.data?.accounts || [];
+  const activeId = state.data?.activeId;
+  const auth = state.data?.auth || {};
+  const strategy = state.data?.strategy || "credits";
+  const summary = state.data?.creditsSummary || { total: 0, knownCount: 0, okCount: 0, totalCount: accounts.length };
+  const sInfo = STRATEGY_INFO[strategy] || STRATEGY_INFO.credits;
+
+  const statusMeta = (st) => {
+    if (st === "invalid") return { label: "已失效", badge: "badge-err", color: "var(--danger)" };
+    if (st === "exhausted") return { label: "额度耗尽", badge: "badge-warn", color: "var(--warn)" };
+    return { label: "正常", badge: "badge-ok", color: "var(--ok-text)" };
+  };
+
+  return `
+  <div class="status-banner ${auth.ok ? "is-ok" : "is-err"}">
+    <span class="dot ${auth.ok ? "dot-ok" : "dot-err"}"></span>
+    <strong>${auth.ok ? "当前登录态有效" : "当前登录态异常"}</strong>
+    <span style="opacity:.85">${escapeHtml(auth.ok ? auth.name || auth.uid || "" : auth.reason || "请检查或重新扫码绑定")}</span>
+  </div>
+
+  <div class="section strategy-bar">
+    <div class="strategy-meta">
+      <div class="strategy-title">
+        <span>调度策略</span>
+        <span class="badge tnum">${summary.okCount}/${accounts.length} 可用</span>
+        ${summary.knownCount > 0 ? `<span class="badge badge-brand tnum">${icon("coins")}总积分 ${fmtNum(summary.total)}</span>` : ""}
+      </div>
+      <div class="strategy-desc">${escapeHtml(sInfo.desc)}</div>
+    </div>
+    <div class="strategy-group" role="group" aria-label="账号调度策略">
+      ${Object.entries(STRATEGY_INFO)
+        .map(
+          ([k, v]) =>
+            `<button class="strategy-btn ${strategy === k ? "active" : ""}" type="button" data-act="set-strategy" data-strategy="${k}">${v.label}</button>`,
+        )
+        .join("")}
+    </div>
+  </div>
+
+  ${
+    accounts.length
+      ? `<div class="acc-grid">${accounts
+          .map((a) => {
+            const isActive = a.id === activeId;
+            const st = statusMeta(a.status);
+            const hasCredits = typeof a.credits === "number";
+            const creditsLabel = hasCredits ? fmtNum(a.credits) : "未探测";
+            const creditsSub = a.creditsNote ? ` · ${a.creditsNote}` : "";
+            return `
+            <div class="acc-card ${strategy === "manual" && isActive ? "active" : ""}">
+              <div class="acc-top">
+                <div class="avatar">${avatarInitial(a.name || a.userInfo?.name)}</div>
+                <div style="flex:1;min-width:0">
+                  <div class="acc-name">${escapeHtml(a.name || "未命名")}</div>
+                  <div class="acc-meta mono">UID ${escapeHtml(a.userInfo?.uid || "—")}</div>
+                </div>
+                <div class="row" style="gap:4px">
+                  ${strategy === "manual" && isActive ? '<span class="badge badge-brand">使用中</span>' : ""}
+                  <span class="badge ${st.badge}">${st.label}</span>
+                </div>
+              </div>
+
+              <div class="acc-kv">
+                <div class="acc-kv-item">
+                  <span>积分余额</span>
+                  <b class="tnum" title="${hasCredits ? a.credits : "未探测"}${escapeHtml(creditsSub)}">${escapeHtml(creditsLabel)}${escapeHtml(creditsSub)}</b>
+                </div>
+                <div class="acc-kv-item">
+                  <span>调用 / 失败</span>
+                  <b class="tnum">${fmtNum(a.requests || 0)} 次 / ${a.failures || 0} 错</b>
+                </div>
+                <div class="acc-kv-item">
+                  <span>上次使用</span>
+                  <b>${a.lastUsedAt ? fmtTime(a.lastUsedAt) : "尚未使用"}</b>
+                </div>
+                <div class="acc-kv-item">
+                  <span>更新 / 探测</span>
+                  <b>${fmtTime(a.creditsUpdatedAt || a.updatedAt)}</b>
+                </div>
+              </div>
+
+              ${a.lastError && a.status !== "ok" ? `<div class="acc-error-line">${escapeHtml(a.lastError)}</div>` : ""}
+
+              <div class="acc-actions">
+                <button class="btn btn-sm btn-ghost" type="button" data-act="refresh-credits" data-id="${a.id}" title="从豆包实时拉取积分">${icon("refresh")}刷新积分</button>
+                <button class="btn btn-sm btn-ghost" type="button" data-act="edit-credits" data-id="${a.id}" title="手动设置积分">${icon("edit")}编辑</button>
+                ${
+                  a.status !== "ok"
+                    ? `<button class="btn btn-sm" type="button" data-act="restore-account" data-id="${a.id}">恢复</button>`
+                    : ""
+                }
+                ${
+                  strategy === "manual" && !isActive
+                    ? `<button class="btn btn-sm" type="button" data-act="activate" data-id="${a.id}">设为当前</button>`
+                    : ""
+                }
+                <div class="spacer"></div>
+                <button class="icon-btn btn-danger-ghost" type="button" data-act="del-account" data-id="${a.id}" title="删除账号">${icon("trash")}</button>
+              </div>
+            </div>`;
+          })
+          .join("")}</div>`
+      : `<div class="section">
+          <div class="empty">
+            <div class="empty-icon">${icon("users")}</div>
+            <div class="empty-title">还没有绑定豆包账号</div>
+            <div>使用豆包 App 扫码登录，凭证仅保存在本地</div>
+            <button class="btn btn-primary btn-sm" type="button" data-act="add-account" style="margin-top:14px">${icon("scan")}扫码绑定</button>
+          </div>
+        </div>`
+  }`;
+}
+
+/* ---------- API Key ---------- */
+
+function pageKeys() {
+  const keys = state.data?.keys || [];
+  const today = todayKey();
+  const base = location.origin;
+
+  return `
+  <div class="section section-flush">
+    ${
+      keys.length
+        ? `<div class="table-head">
+            <div>名称与密钥</div>
+            <div>今日用量</div>
+            <div>累计调用</div>
+            <div style="text-align:right">操作</div>
+          </div>
+          ${keys
+            .map((k) => {
+              const used = k.dayUsage?.[today] || 0;
+              const pct = k.quotaPerDay ? Math.min(100, (used / k.quotaPerDay) * 100) : 0;
+              const barCls = pct >= 100 ? "is-full" : pct >= 80 ? "is-warn" : "";
+              return `
+              <div class="list-row ${k.enabled ? "" : "is-disabled"}">
+                <div style="min-width:0">
+                  <div class="kname">
+                    <span>${escapeHtml(k.name || "未命名")}</span>
+                    ${k.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-err">已禁用</span>'}
+                  </div>
+                  <div class="kmask mono">${escapeHtml(k.masked || "")}</div>
+                </div>
+                <div class="col-hide-sm" data-label="今日">
+                  <div class="knum">${used}${k.quotaPerDay ? `<span class="ksub"> / ${k.quotaPerDay}</span>` : `<span class="ksub"> / 不限</span>`}</div>
+                  ${k.quotaPerDay ? `<div class="mini-bar ${barCls}"><i style="width:${pct}%"></i></div>` : ""}
+                </div>
+                <div class="col-hide-sm" data-label="累计">
+                  <div class="knum">${fmtNum(k.usageCount || 0)}</div>
+                  <div class="ksub">${k.lastUsedAt ? fmtTime(k.lastUsedAt) : "尚未使用"}</div>
+                </div>
+                <div class="row col-actions" style="gap:4px;justify-content:flex-end">
+                  <button class="btn btn-sm btn-ghost" type="button" data-act="toggle-key" data-id="${k.id}" data-enabled="${k.enabled ? 0 : 1}">
+                    ${icon("power")}${k.enabled ? "禁用" : "启用"}
+                  </button>
+                  <button class="icon-btn btn-danger-ghost" type="button" data-act="del-key" data-id="${k.id}" title="删除 Key">${icon("trash")}</button>
+                </div>
+              </div>`;
+            })
+            .join("")}`
+        : `<div class="empty">
+            <div class="empty-icon">${icon("key")}</div>
+            <div class="empty-title">还没有 API Key</div>
+            <div>生成密钥后即可在 OpenAI 或 Claude 客户端中接入</div>
+            <button class="btn btn-primary btn-sm" type="button" data-act="new-key" style="margin-top:14px">${icon("plus")}生成新 Key</button>
+          </div>`
+    }
+  </div>
+
+  <div class="guide-grid">
+    <div class="guide-box">
+      <div class="guide-box-title">OpenAI 客户端接入</div>
+      <div class="guide-line">
+        <span>Base URL</span>
+        <span class="row" style="gap:4px">
+          <code class="guide-code mono">${escapeHtml(base)}/v1</code>
+          <button class="icon-btn" type="button" data-copy="${escapeHtml(base)}/v1" title="复制">${icon("copy")}</button>
+        </span>
+      </div>
+      <div class="guide-line">
+        <span>鉴权头</span>
+        <code class="guide-code mono">Authorization: Bearer sk-dob-...</code>
+      </div>
+    </div>
+
+    <div class="guide-box">
+      <div class="guide-box-title">Claude / Anthropic 接入</div>
+      <div class="guide-line">
+        <span>Base URL</span>
+        <span class="row" style="gap:4px">
+          <code class="guide-code mono">${escapeHtml(base)}</code>
+          <button class="icon-btn" type="button" data-copy="${escapeHtml(base)}" title="复制">${icon("copy")}</button>
+        </span>
+      </div>
+      <div class="guide-line">
+        <span>环境变量</span>
+        <code class="guide-code mono">ANTHROPIC_AUTH_TOKEN=sk-dob-...</code>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---------- 用户（管理员） ---------- */
+
+function pageUsers() {
+  if (state.me?.role !== "admin") {
+    return `<div class="section"><div class="empty"><div class="empty-icon">${icon("shield")}</div><div class="empty-title">需要管理员权限</div></div></div>`;
+  }
+  const users = state.data?.users || [];
+
+  return `
+  <div class="section section-flush">
+    ${
+      users.length
+        ? `<div class="table-head user-row">
+            <div>用户</div>
+            <div>角色</div>
+            <div>最后登录</div>
+            <div style="text-align:right">操作</div>
+          </div>
+          ${users
+            .map((u) => {
+              const isMe = u.id === state.me?.id;
+              const isAdmin = u.role === "admin";
+              return `
+              <div class="list-row user-row">
+                <div class="user-cell">
+                  <div class="user-avatar-sm">${avatarInitial(u.username)}</div>
+                  <div style="min-width:0">
+                    <div class="kname">
+                      <span>${escapeHtml(u.username)}</span>
+                      ${isMe ? '<span class="badge badge-dark">当前</span>' : ""}
+                    </div>
+                    <div class="kmask">创建于 ${fmtTime(u.createdAt)}</div>
+                  </div>
+                </div>
+                <div class="col-hide-sm" data-label="角色">
+                  <span class="badge ${isAdmin ? "badge-brand" : ""}">${isAdmin ? "管理员" : "普通用户"}</span>
+                </div>
+                <div class="col-hide-sm" data-label="最后登录">
+                  <div class="knum" style="font-size:12.5px;font-weight:500">${fmtTime(u.lastLoginAt)}</div>
+                </div>
+                <div class="row col-actions" style="gap:4px;justify-content:flex-end">
+                  ${
+                    !isMe
+                      ? `<button class="btn btn-sm btn-ghost" type="button" data-act="toggle-role" data-id="${u.id}" data-name="${escapeHtml(u.username)}" data-role="${isAdmin ? "user" : "admin"}">
+                          ${isAdmin ? "设为普通" : "设为管理"}
+                        </button>`
+                      : ""
+                  }
+                  <button class="btn btn-sm btn-ghost" type="button" data-act="reset-pwd" data-id="${u.id}" data-name="${escapeHtml(u.username)}">改密码</button>
+                  ${
+                    !isMe
+                      ? `<button class="icon-btn btn-danger-ghost" type="button" data-act="del-user" data-id="${u.id}" data-name="${escapeHtml(u.username)}" title="删除用户">${icon("trash")}</button>`
+                      : ""
+                  }
+                </div>
+              </div>`;
+            })
+            .join("")}`
+        : `<div class="empty"><div class="empty-icon">${icon("shield")}</div><div class="empty-title">暂无用户</div></div>`
+    }
+  </div>
+
+  <div class="notice">
+    ${icon("info")}
+    <div>系统不开放自助注册，新用户由管理员创建。删除用户或重置密码后，该用户的现有登录会话会立即失效；系统至少保留一位管理员。</div>
+  </div>`;
+}
+
+/* ---------- 设置 ---------- */
+
+function pageSettings() {
+  return `
+  <div class="grid-2" style="margin-bottom:16px">
+    <div class="section" style="margin-bottom:0">
+      <div class="section-head">
+        <h3>修改我的密码</h3>
+      </div>
+      <p class="faint" style="font-size:12.5px;margin-bottom:14px">修改成功后会立即退出当前会话，需要使用新密码重新登录。</p>
+      <form id="pwdForm">
+        <div class="field">
+          <label for="newPwd">新密码</label>
+          <div class="input-wrap">
+            <input class="input" type="password" id="newPwd" autocomplete="new-password" placeholder="请输入至少 6 位新密码" />
+            <button class="input-eye" type="button" data-eye="newPwd" tabindex="-1" title="显示或隐藏密码">${icon("eye")}</button>
+          </div>
+        </div>
+        <div class="row" style="gap:8px;margin-top:16px">
+          <button class="btn btn-primary" type="submit">${icon("lock")}更新密码</button>
+          <button class="btn btn-ghost" type="button" data-act="logout">${icon("logout")}退出登录</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="section" style="margin-bottom:0">
+      <div class="section-head">
+        <h3>运行环境</h3>
+      </div>
+      <div class="kv-list">
+        <div class="kv-row">
+          <span class="kv-k">当前用户</span>
+          <span class="kv-v mono">${escapeHtml(state.me?.username || "—")}</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">用户角色</span>
+          <span class="kv-v">${state.me?.role === "admin" ? "管理员" : "普通用户"}</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">服务版本</span>
+          <span class="kv-v mono">v${APP_VERSION}</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">服务地址</span>
+          <span class="kv-v mono">${escapeHtml(location.origin)}</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">豆包账号 / API Key</span>
+          <span class="kv-v tnum">${state.data?.accounts?.length || 0} 个账号 · ${state.data?.keys?.length || 0} 个 Key</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notice">
+    ${icon("info")}
+    <div>本项目通过豆包客户端同款接口访问模型，非官方 API；使用会消耗对应账号额度。所有凭证与密钥均存储于本机 <code class="mono">data/</code> 目录，请妥善保管，切勿外发或提交至代码仓库。</div>
+  </div>`;
+}
+
+/* ============================================================
+   交互分发
+   ============================================================ */
+
+async function onContentClick(e) {
+  const t = e.target.closest("[data-act], [data-copy]");
+  if (!t) return;
+
+  if (t.dataset.copy !== undefined) {
+    const ok = await copyText(t.dataset.copy);
+    if (ok) {
+      t.classList.add("ok");
+      t.innerHTML = icon("check");
+      setTimeout(() => {
+        t.classList.remove("ok");
+        t.innerHTML = icon("copy");
+      }, 1400);
+      toast("已复制到剪贴板");
+    } else toast("复制失败", "err");
+    return;
+  }
+
+  switch (t.dataset.act) {
+    case "refresh":
+      await refreshData({ manual: true });
+      toast("已刷新");
+      break;
+    case "goto-accounts":
+      location.hash = "#/accounts";
+      break;
+    case "show-curl":
+      showCurlModal();
+      break;
+    case "add-account":
+      openAddAccountModal();
+      break;
+    case "set-strategy":
+      await doSetStrategy(t.dataset.strategy);
+      break;
+    case "activate":
+      await doActivate(t.dataset.id);
+      break;
+    case "refresh-credits":
+      await doRefreshCredits(t.dataset.id, t);
+      break;
+    case "edit-credits":
+      openEditCreditsModal(t.dataset.id);
+      break;
+    case "restore-account":
+      await doRestoreAccount(t.dataset.id);
+      break;
+    case "del-account":
+      await doDeleteAccount(t.dataset.id);
+      break;
+    case "new-key":
+      openNewKeyModal();
+      break;
+    case "toggle-key":
+      await doToggleKey(t.dataset.id, t.dataset.enabled === "1");
+      break;
+    case "del-key":
+      await doDeleteKey(t.dataset.id);
+      break;
+    case "new-user":
+      openNewUserModal();
+      break;
+    case "toggle-role":
+      await doToggleRole(t.dataset.id, t.dataset.name, t.dataset.role);
+      break;
+    case "del-user":
+      await doDeleteUser(t.dataset.id, t.dataset.name);
+      break;
+    case "reset-pwd":
+      openResetPasswordModal(t.dataset.id, t.dataset.name);
+      break;
+    case "logout":
+      await doLogout();
+      break;
+  }
+}
+
+function isUserEditing() {
+  if (isModalOpen()) return true;
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+async function refreshData({ manual = false } = {}) {
+  try {
+    state.data = await API.overview();
+    state.me = state.data.me || state.me;
+    syncSidebarStatus();
+    if (manual || !isUserEditing()) {
+      renderPage({ animate: false });
+      syncHeader();
+    }
+  } catch (e) {
+    if (e.code === 401) return doLogout();
+    if (manual) toast(e.message, "err");
+  }
+}
+
+/* ---------- 账号 ---------- */
+
+async function doSetStrategy(strategy) {
+  if (!strategy || strategy === state.data?.strategy) return;
+  try {
+    await API.setStrategy(strategy);
+    await refreshData({ manual: true });
+    toast(`已切换调度策略：${STRATEGY_INFO[strategy]?.label || strategy}`);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function doActivate(id) {
+  try {
+    await API.activate(id);
+    await refreshData({ manual: true });
+    toast("已切换当前账号");
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function doRefreshCredits(id, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await API.refreshCredits(id);
+    await refreshData({ manual: true });
+    const c = r.credits !== null && r.credits !== undefined ? r.credits : "未知";
+    toast(`积分已刷新：${c}${r.note ? `（${r.note}）` : ""}`);
+  } catch (e) {
+    await refreshData({ manual: false });
+    toast(`刷新积分失败：${e.message}`, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openEditCreditsModal(id) {
+  const acc = state.data?.accounts?.find((a) => a.id === id);
+  if (!acc) return;
+  modal({
+    title: `编辑「${acc.name || "账号"}」积分`,
+    desc: "留空将清除已记录的积分值；填入大于 0 的数值会自动恢复耗尽状态",
+    body: `
+      <div class="field">
+        <label for="edCredits">积分余额</label>
+        <input class="input" id="edCredits" type="number" min="0" placeholder="例如：1000" value="${acc.credits ?? ""}" />
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label for="edNote">备注（可选）</label>
+        <input class="input" id="edNote" placeholder="例如：会员赠送 / 手动校准" value="${escapeHtml(acc.creditsNote || "")}" />
+      </div>`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "保存",
+        kind: "primary",
+        onClick: async ({ close, root: r }) => {
+          const raw = r.querySelector("#edCredits").value.trim();
+          const note = r.querySelector("#edNote").value.trim();
+          const credits = raw === "" ? null : Number(raw);
+          try {
+            await API.setCredits(id, credits, note);
+            close();
+            await refreshData({ manual: true });
+            toast("积分已更新");
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+async function doRestoreAccount(id) {
+  try {
+    await API.restoreAccount(id);
+    await refreshData({ manual: true });
+    toast("账号已恢复为正常状态");
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function doDeleteAccount(id) {
+  const acc = state.data?.accounts?.find((a) => a.id === id);
+  modal({
+    title: "删除豆包账号",
+    desc: `确定删除「${acc?.name || "该账号"}」？删除后需重新扫码才能恢复。`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "确认删除",
+        kind: "danger",
+        onClick: async ({ close }) => {
+          try {
+            await API.removeAccount(id);
+            close();
+            await refreshData({ manual: true });
+            toast("账号已删除");
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+function openAddAccountModal() {
+  let timer = null;
+  let closed = false;
+  const stop = () => {
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
+
+  const m = modal({
+    title: "扫码绑定豆包账号",
+    desc: "打开豆包 App → 对话 → 右下角 + → 扫一扫",
+    onClose: () => {
+      closed = true;
+      stop();
+    },
+    body: `
+      <div class="qr-stage is-loading" id="modalQr">
+        <div class="skeleton" style="width:100%;height:100%;border-radius:6px"></div>
+      </div>
+      <div class="auth-status" id="modalQrStatus"><span class="dot dot-warn"></span><span>正在获取二维码…</span></div>
+      <div id="modalQrRetry" style="display:none;text-align:center;margin-top:8px">
+        <button class="btn btn-sm" type="button" id="btnRetryQr">${icon("refresh")}重新获取二维码</button>
+      </div>`,
+    actions: [{ label: "关闭", onClick: ({ close }) => close() }],
+  });
+
+  const retryBox = m.root.querySelector("#modalQrRetry");
+  m.root.querySelector("#btnRetryQr").addEventListener("click", () => loadQr());
+
+  function setStatus(text, kind) {
+    const el = m.root.querySelector("#modalQrStatus");
+    if (el) el.innerHTML = `<span class="dot dot-${kind}"></span><span>${escapeHtml(text)}</span>`;
+  }
+
+  async function loadQr() {
+    stop();
+    retryBox.style.display = "none";
+    const stage = m.root.querySelector("#modalQr");
+    stage.className = "qr-stage is-loading";
+    stage.innerHTML = `<div class="skeleton" style="width:100%;height:100%;border-radius:6px"></div>`;
+    setStatus("正在获取二维码…", "warn");
+
+    try {
+      const qr = await API.newQr();
+      if (closed) return;
+      stage.className = "qr-stage";
+      stage.innerHTML = `<img src="${qr.qrcode}" alt="豆包扫码二维码"/><div class="scanline"></div>`;
+      setStatus("等待扫码…", "warn");
+
+      let n = 0;
+      timer = setInterval(async () => {
+        if (closed) return stop();
+        if (++n > 160) {
+          stop();
+          setStatus("二维码已过期", "err");
+          retryBox.style.display = "block";
+          return;
+        }
+        try {
+          const d = await API.pollQr(qr.token);
+          if (closed) return stop();
+          if (d.status === "scanned" || d.status === "scanning") {
+            setStatus("已扫码，请在手机端确认登录", "warn");
+          } else if (d.status === "success") {
+            stop();
+            setStatus("绑定成功", "ok");
+            closeModal();
+            await refreshData({ manual: true });
+            toast("豆包账号已绑定");
+          } else if (d.status === "expired" || d.status === "canceled") {
+            stop();
+            setStatus(d.status === "canceled" ? "已取消扫码" : "二维码已过期", "err");
+            retryBox.style.display = "block";
+          }
+        } catch {}
+      }, 2000);
+    } catch (e) {
+      if (closed) return;
+      setStatus("获取失败：" + e.message, "err");
+      retryBox.style.display = "block";
+    }
+  }
+
+  loadQr();
+}
+
+/* ---------- API Key ---------- */
+
+function openNewKeyModal() {
+  modal({
+    title: "生成 API Key",
+    desc: "明文密钥仅在创建时展示一次，请及时保存",
+    body: `
+      <div class="field">
+        <label for="keyName">名称</label>
+        <input class="input" id="keyName" placeholder="例如：Cherry Studio / 本地开发" />
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label for="keyQuota">每日调用额度（0 表示不限）</label>
+        <input class="input" id="keyQuota" type="number" min="0" placeholder="0" />
+      </div>`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "生成",
+        kind: "primary",
+        onClick: async ({ close, root: r }) => {
+          const name = r.querySelector("#keyName").value.trim();
+          const quota = Number(r.querySelector("#keyQuota").value) || 0;
+          try {
+            const k = await API.createKey({ name, quotaPerDay: quota });
+            close();
+            showSecretModal("API Key 已生成", "明文只显示这一次，关闭后无法再次查看", k.key);
+            await refreshData({ manual: true });
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+function showSecretModal(title, desc, secret) {
+  const m = modal({
+    title,
+    desc,
+    body: `
+      <div class="endpoint" style="margin:0">
+        <div class="v mono" style="font-size:12.5px">${escapeHtml(secret)}</div>
+        <button class="icon-btn" type="button" data-copy-secret title="复制">${icon("copy")}</button>
+      </div>`,
+    actions: [
+      {
+        label: "复制并关闭",
+        kind: "primary",
+        onClick: async ({ close }) => {
+          await copyText(secret);
+          close();
+          toast("已复制到剪贴板");
+        },
+      },
+    ],
+  });
+  m.root.querySelector("[data-copy-secret]").addEventListener("click", async () => {
+    const ok = await copyText(secret);
+    toast(ok ? "已复制到剪贴板" : "复制失败", ok ? "ok" : "err");
+  });
+}
+
+async function doToggleKey(id, enabled) {
+  try {
+    await API.toggleKey(id, enabled);
+    await refreshData({ manual: true });
+    toast(enabled ? "Key 已启用" : "Key 已禁用");
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function doDeleteKey(id) {
+  const k = state.data?.keys?.find((x) => x.id === id);
+  modal({
+    title: "删除 API Key",
+    desc: `删除「${k?.name || "该 Key"}」后，使用该密钥的客户端将立即失效。`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "确认删除",
+        kind: "danger",
+        onClick: async ({ close }) => {
+          try {
+            await API.deleteKey(id);
+            close();
+            await refreshData({ manual: true });
+            toast("Key 已删除");
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+/* ---------- 用户 ---------- */
+
+function openNewUserModal() {
+  modal({
+    title: "添加用户",
+    desc: "不填写密码将自动生成 12 位随机密码",
+    body: `
+      <div class="field">
+        <label for="nuName">用户名</label>
+        <input class="input" id="nuName" placeholder="3–32 位字母、数字、下划线" />
+      </div>
+      <div class="field">
+        <label for="nuPwd">初始密码（至少 6 位）</label>
+        <input class="input" id="nuPwd" placeholder="留空则自动生成" />
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label for="nuRole">角色</label>
+        <select class="input" id="nuRole">
+          <option value="user">普通用户</option>
+          <option value="admin">管理员</option>
+        </select>
+      </div>`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "创建",
+        kind: "primary",
+        onClick: async ({ close, root: r }) => {
+          const username = r.querySelector("#nuName").value.trim();
+          let password = r.querySelector("#nuPwd").value.trim();
+          const role = r.querySelector("#nuRole").value;
+          if (!password) password = randomPassword(12);
+          try {
+            await API.createUser({ username, password, role });
+            close();
+            showSecretModal("用户已创建", `账号 ${username} 的初始密码仅显示这一次，请转交给对方`, password);
+            await refreshData({ manual: true });
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+function openResetPasswordModal(id, name) {
+  modal({
+    title: `重置「${name}」的密码`,
+    desc: "重置后该用户会被立即踢下线",
+    body: `
+      <div class="field" style="margin-bottom:0">
+        <label for="rpPwd">新密码</label>
+        <input class="input" id="rpPwd" placeholder="至少 6 位字符" />
+      </div>`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "确认重置",
+        kind: "primary",
+        onClick: async ({ close, root: r }) => {
+          const pwd = r.querySelector("#rpPwd").value.trim();
+          if (pwd.length < 6) return toast("密码至少 6 位", "err");
+          try {
+            await API.resetUserPassword(id, pwd);
+            close();
+            toast("密码已重置");
+            await refreshData({ manual: true });
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+async function doToggleRole(id, name, nextRole) {
+  const label = nextRole === "admin" ? "管理员" : "普通用户";
+  modal({
+    title: "修改用户角色",
+    desc: `确定将「${name}」调整为${label}？`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "确认修改",
+        kind: "primary",
+        onClick: async ({ close }) => {
+          try {
+            await API.setUserRole(id, nextRole);
+            close();
+            await refreshData({ manual: true });
+            toast(`已调整为${label}`);
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+async function doDeleteUser(id, name) {
+  modal({
+    title: "删除用户",
+    desc: `确定删除「${name}」？该用户的登录会话将立即失效。`,
+    actions: [
+      { label: "取消", onClick: ({ close }) => close() },
+      {
+        label: "确认删除",
+        kind: "danger",
+        onClick: async ({ close }) => {
+          try {
+            await API.deleteUser(id);
+            close();
+            await refreshData({ manual: true });
+            toast("用户已删除");
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        },
+      },
+    ],
+  });
+}
+
+/* ---------- 设置 ---------- */
+
+async function doSavePassword() {
+  const input = document.getElementById("newPwd");
+  const pwd = input?.value?.trim();
+  if (!pwd || pwd.length < 6) return toast("新密码至少 6 位", "err");
+  try {
+    await API.setPassword(pwd);
+    toast("密码已修改，请重新登录");
+    setTimeout(() => {
+      stopOverviewPolling();
+      state.authed = false;
+      state.data = null;
+      state.me = null;
+      renderAuth();
+    }, 850);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+/* ---------- 调用示例（Tab + 一键复制） ---------- */
+
+function showCurlModal() {
+  const key = "sk-dob-YOUR_API_KEY";
+  const base = location.origin;
+
+  const samples = [
+    {
+      id: "chat",
+      label: "OpenAI Chat",
+      endpoint: "POST /v1/chat/completions",
+      cmd: `curl ${base}/v1/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"person-deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"你好"}],"stream":true}'`,
+    },
+    {
+      id: "anthropic",
+      label: "Anthropic",
+      endpoint: "POST /v1/messages",
+      cmd: `curl ${base}/v1/messages \\\n  -H "x-api-key: ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"person-deepseek-v4-1-flash-261017","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'`,
+    },
+    {
+      id: "responses",
+      label: "OpenAI Responses",
+      endpoint: "POST /v1/responses",
+      cmd: `curl ${base}/v1/responses \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"person-deepseek-v4-1-flash-261017","input":"你好"}'`,
+    },
+  ];
+
+  let active = samples[0];
+
+  const m = modal({
+    title: "API 调用示例",
+    desc: "请将示例中的 sk-dob-YOUR_API_KEY 替换为你生成的真实 Key",
+    size: "lg",
+    body: `
+      <div class="tabs" id="curlTabs">
+        ${samples
+          .map((s, i) => `<button class="tab-btn ${i === 0 ? "active" : ""}" type="button" data-tab="${s.id}">${s.label}</button>`)
+          .join("")}
+      </div>
+      <div class="code-box">
+        <div class="code-copy-bar">
+          <span class="mono" id="curlEndpoint">${active.endpoint}</span>
+          <button class="code-copy-btn" type="button" id="curlCopyBtn">${icon("copy")}<span>复制命令</span></button>
+        </div>
+        <pre class="mono" id="curlPre">${escapeHtml(active.cmd)}</pre>
+      </div>`,
+    actions: [{ label: "关闭", onClick: ({ close }) => close() }],
+  });
+
+  m.root.querySelector("#curlTabs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-tab]");
+    if (!btn) return;
+    const found = samples.find((s) => s.id === btn.dataset.tab);
+    if (!found) return;
+    active = found;
+    m.root.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    m.root.querySelector("#curlEndpoint").textContent = active.endpoint;
+    m.root.querySelector("#curlPre").textContent = active.cmd;
+  });
+
+  m.root.querySelector("#curlCopyBtn").addEventListener("click", async () => {
+    const ok = await copyText(active.cmd);
+    toast(ok ? "命令已复制" : "复制失败", ok ? "ok" : "err");
+  });
+}
+
+/* ============================================================
+   辅助工具
+   ============================================================ */
+
+function bindEyeButtons(container) {
+  container.querySelectorAll("[data-eye]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const inp = container.querySelector(`#${btn.dataset.eye}`);
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.innerHTML = icon(show ? "eyeOff" : "eye");
+      inp.focus();
+    });
+  });
+}
+
+function startOverviewPolling() {
+  stopOverviewPolling();
+  state.overviewTimer = setInterval(() => {
+    if (!state.authed || document.hidden) return;
+    refreshData({ manual: false }).catch(() => {});
+  }, 15000);
+}
+
+function stopOverviewPolling() {
+  if (state.overviewTimer) clearInterval(state.overviewTimer);
+  state.overviewTimer = null;
+}
+
+function todayKey(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function usageSeries(keys, days) {
+  const out = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    const k = todayKey(d);
+    const value = keys.reduce((s, x) => s + (x.dayUsage?.[k] || 0), 0);
+    out.push({ label: `${d.getMonth() + 1}/${d.getDate()}`, value, today: i === 0 });
+  }
+  return out;
+}
+
+function avatarInitial(name) {
+  const n = name || "?";
+  return escapeHtml(String(n).trim().slice(0, 1).toUpperCase());
+}
+
+function randomPassword(len = 12) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const arr = new Uint8Array(len);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => alphabet[b % alphabet.length]).join("");
+}
+
+boot();
