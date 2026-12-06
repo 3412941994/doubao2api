@@ -172,7 +172,7 @@
   4. `consumeSSEEvents` 测试：`end_type === 1` 提前中止、仍保留 `conversationId`、以及 `block_type === 10040` 去重提取 `reasoning`。
   5. `estimateTokens`、`buildUsage` 与 `stream_options.include_usage` 输出格式测试。
 - **验收步骤**：
-  1. `npm test`（`node --test test/`）全部通过，零跳过或放宽断言。
+  1. `npm test`（`node --test`）全部通过，零跳过或放宽断言。
   2. `npm run doctor` 自检全绿；新积分接口可真实返回当前已绑定账号的余额。
   3. 实际发起 `/v1/chat/completions`（流式 + 非流式 + `include_usage`）与 `/v1/messages` 请求，确认响应完整、延迟降低、且 `autoDeleteConversation` 开启时豆包侧临时会话仍被正常清理。
   4. 同步更新 [README.md](../README.md) 与 [docs/DEPLOY.md](../docs/DEPLOY.md) 中新增的环境变量（如 `DOB_MAX_CONCURRENCY`、`DOB_MAX_RETRIES`）与功能说明。

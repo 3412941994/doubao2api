@@ -30,7 +30,7 @@ const {
   consumeSSEEvents,
   streamCompletion,
 } = await import("../src/upstream/completion.js");
-const { run } = await import("../src/protocols/core.js");
+const { run, peekConversationMeta } = await import("../src/protocols/core.js");
 const { estimateTokens, buildUsage, makeCompletion } = await import("../src/translate/response.js");
 const { handleChatCompletions } = await import("../src/protocols/openai-chat.js");
 const { handleResponses } = await import("../src/protocols/openai-responses.js");
@@ -43,6 +43,26 @@ saveModelCache(BUILTIN_MODELS);
 
 const SAMPLE_COOKIES = [{ name: "sessionid", value: "tok_test" }];
 const SAMPLE_IDENTITY = { deviceId: "123456", webId: "654321", webTabId: "tab-1", userAgent: "Mozilla/5.0" };
+
+test("peekConversationMeta: 预读后取消会关闭尚未开始重放的原始流", async () => {
+  const controller = new AbortController();
+  let closed = false;
+  async function* source() {
+    try {
+      yield { type: "meta", conversationId: "cid-1" };
+    } finally {
+      closed = true;
+    }
+  }
+  const iter = source();
+  const peeked = await peekConversationMeta(iter, { signal: controller.signal });
+  assert.equal(peeked.conversationId, "cid-1");
+  controller.abort();
+  await new Promise((resolve) => setImmediate(resolve));
+  const closedOnAbort = closed;
+  await iter.return();
+  assert.equal(closedOnAbort, true);
+});
 
 function resetAccountsFile(obj) {
   fs.writeFileSync(path.join(tmpDir, "accounts.json"), JSON.stringify(obj, null, 2), "utf8");

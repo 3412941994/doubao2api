@@ -207,7 +207,7 @@ npm run dev               # 开发模式热重启（node --watch src/index.js）
 npm run doctor            # 自检：账号 / 登录态 / 积分 / 模型 / API Key / 用户
 npm run models            # 列出当前可用模型与推理档位
 npm run key               # 命令行快速生成一个 API Key
-npm test                  # 运行全部 63 个单元测试（node --test test/）
+npm test                  # 运行全部单元测试与离线 HTTP 回归（node --test）
 node cli/dob.js login     # 备用：从本机豆包客户端 CDP 调试端口导入凭证
 ```
 
